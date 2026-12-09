@@ -1,0 +1,31 @@
+# Build outputs
+/dist/
+/build/
+*.exe
+*.test
+*.out
+
+# Go tooling
+/vendor/
+go.work
+go.work.sum
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Logs and coverage reports
+*.log
+/coverage/
+/coverage.out
+
+# Operating system and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
