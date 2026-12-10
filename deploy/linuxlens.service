@@ -5,8 +5,8 @@ After=network.target
 [Service]
 Type=simple
 DynamicUser=yes
-EnvironmentFile=/etc/linuxlens/linuxlens.env
 ExecStart=/usr/local/bin/linuxlens -listen 0.0.0.0:9070
+SupplementaryGroups=systemd-journal adm
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

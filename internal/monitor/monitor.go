@@ -36,8 +36,11 @@ type Account struct {
 	Shell string `json:"shell"`
 }
 type Peer struct {
-	IP          string `json:"ip"`
-	Connections int    `json:"connections"`
+	IP          string   `json:"ip"`
+	Connections int      `json:"connections"`
+	LocalPorts  []int    `json:"localPorts"`
+	RemotePorts []int    `json:"remotePorts"`
+	Services    []string `json:"services"`
 }
 type Network struct {
 	Name     string `json:"name"`
@@ -93,7 +96,7 @@ func command(ctx context.Context, name string, args ...string) ([]string, error)
 	}
 	return strings.Split(s, "\n"), nil
 }
-func (c *Collector) Collect(ctx context.Context) Snapshot {
+func (c *Collector) Collect(ctx context.Context, forceActivity bool) Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := Snapshot{Time: time.Now(), CPUs: runtime.NumCPU(), CPU: -1, Disks: []Disk{}, Processes: []Process{}, Accounts: []Account{}, Sessions: []string{}, Peers: []Peer{}, Network: []Network{}, FailedServices: []string{}, ServiceFailures: []ServiceFailure{}, Notices: []string{}}
@@ -212,7 +215,13 @@ func (c *Collector) Collect(ctx context.Context) Snapshot {
 			s.Network = append(s.Network, Network{strings.TrimSpace(v[0]), number(f[0]), number(f[8])})
 		}
 	}
-	peers := map[string]int{}
+	type peerStats struct {
+		connections int
+		localPorts  map[int]bool
+		remotePorts map[int]bool
+		services    map[string]bool
+	}
+	peers := map[string]*peerStats{}
 	for _, file := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
 		data, e := os.ReadFile(file)
 		if e != nil {
@@ -226,14 +235,35 @@ func (c *Collector) Collect(ctx context.Context) Snapshot {
 			if len(v) < 4 || v[3] != "01" {
 				continue
 			}
-			ip := decodeIP(strings.Split(v[2], ":")[0])
+			localParts := strings.Split(v[1], ":")
+			remoteParts := strings.Split(v[2], ":")
+			if len(localParts) != 2 || len(remoteParts) != 2 {
+				continue
+			}
+			ip := decodeIP(remoteParts[0])
 			if ip != "" {
-				peers[ip]++
+				localPort, _ := strconv.ParseUint(localParts[1], 16, 16)
+				remotePort, _ := strconv.ParseUint(remoteParts[1], 16, 16)
+				stats := peers[ip]
+				if stats == nil {
+					stats = &peerStats{localPorts: map[int]bool{}, remotePorts: map[int]bool{}, services: map[string]bool{}}
+					peers[ip] = stats
+				}
+				stats.connections++
+				stats.localPorts[int(localPort)] = true
+				stats.remotePorts[int(remotePort)] = true
+				if service := tcpService(int(localPort)); service != "" {
+					stats.services["Inbound: "+service] = true
+				} else if service := tcpService(int(remotePort)); service != "" {
+					stats.services["Outbound: "+service] = true
+				} else {
+					stats.services["Other TCP"] = true
+				}
 			}
 		}
 	}
-	for ip, n := range peers {
-		s.Peers = append(s.Peers, Peer{ip, n})
+	for ip, stats := range peers {
+		s.Peers = append(s.Peers, Peer{IP: ip, Connections: stats.connections, LocalPorts: sortedPorts(stats.localPorts), RemotePorts: sortedPorts(stats.remotePorts), Services: sortedStrings(stats.services)})
 	}
 	sort.Slice(s.Peers, func(i, j int) bool { return s.Peers[i].Connections > s.Peers[j].Connections })
 	if len(s.Peers) > 30 {
@@ -249,15 +279,58 @@ func (c *Collector) Collect(ctx context.Context) Snapshot {
 		s.Internet = "reachable"
 		conn.Close()
 	}
-	if c.activityAt.IsZero() || time.Since(c.activityAt) >= time.Minute {
+	if forceActivity || c.activityAt.IsZero() || time.Since(c.activityAt) >= time.Minute {
 		c.activity = collectActivity(ctx)
 		c.activityAt = time.Now()
 	}
 	s.SSH = c.activity.SSH
 	s.Web = c.activity.Web
 	s.Notices = append(s.Notices, c.activity.Notices...)
-	s.Notices = append(s.Notices, "IP counts are current established TCP connections, including outbound connections; they are not HTTP request counts.", "Login-capable accounts are derived from /etc/passwd; directory-service accounts and SSH-only session classification are not included.")
+	s.Notices = append(s.Notices, "IP counts are current established TCP connections, including inbound and outbound traffic; they are not website visits. Browser/device details are available only when web access logs include a User-Agent.", "Login-capable accounts are derived from /etc/passwd; directory-service accounts and SSH-only session classification are not included.")
 	return s
+}
+
+func sortedPorts(ports map[int]bool) []int {
+	result := make([]int, 0, len(ports))
+	for port := range ports {
+		result = append(result, port)
+	}
+	sort.Ints(result)
+	return result
+}
+
+func sortedStrings(values map[string]bool) []string {
+	result := make([]string, 0, len(values))
+	for value := range values {
+		result = append(result, value)
+	}
+	sort.Strings(result)
+	return result
+}
+
+func tcpService(port int) string {
+	switch port {
+	case 22:
+		return "SSH"
+	case 53:
+		return "DNS"
+	case 80:
+		return "HTTP"
+	case 443:
+		return "HTTPS"
+	case 3306:
+		return "MySQL"
+	case 5432:
+		return "PostgreSQL"
+	case 6379:
+		return "Redis"
+	case 9070:
+		return "LinuxLens dashboard"
+	case 27017:
+		return "MongoDB"
+	default:
+		return ""
+	}
 }
 
 func classifyService(line string) ServiceFailure {

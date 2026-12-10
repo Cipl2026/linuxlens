@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -40,6 +41,8 @@ type WebIP struct {
 	Requests  int    `json:"requests"`
 	Errors4xx int    `json:"errors4xx"`
 	Errors5xx int    `json:"errors5xx"`
+	Browser   string `json:"browser"`
+	Device    string `json:"device"`
 }
 type WebActivity struct {
 	Available     bool     `json:"available"`
@@ -58,8 +61,7 @@ type ActivityData struct {
 
 var acceptedSSH = regexp.MustCompile(`Accepted ([^ ]+) for ([^ ]+) from ([^ ]+)`)
 var failedSSH = regexp.MustCompile(`Failed ([^ ]+) for (?:invalid user )?([^ ]+) from ([^ ]+)`)
-var invalidSSH = regexp.MustCompile(`Invalid user ([^ ]+) from ([^ ]+)`)
-var accessLogLine = regexp.MustCompile(`^(\S+) \S+ \S+ \[([^]]+)\] "[^"]*" (\d{3})\b`)
+var accessLogLine = regexp.MustCompile(`^(\S+) \S+ \S+ \[([^]]+)\] "[^"]*" (\d{3})\b(?: \d+ "[^"]*" "([^"]*)")?`)
 
 func collectActivity(ctx context.Context) ActivityData {
 	data := ActivityData{Notices: []string{}}
@@ -70,10 +72,14 @@ func collectActivity(ctx context.Context) ActivityData {
 
 func collectSSH(ctx context.Context, notices *[]string) SSHActivity {
 	result := SSHActivity{WindowHours: 24, ByIP: []SSHIP{}, Recent: []SSHEvent{}}
-	lines, err := command(ctx, "journalctl", "--since=24 hours ago", "--no-pager", "-o", "short-iso", "-n", "10000", "-u", "ssh.service")
-	if err != nil {
-		*notices = append(*notices, "SSH authentication history unavailable: journalctl could not read ssh.service logs. Check journal permissions or the SSH service unit name.")
-		return result
+	lines, err := command(ctx, "journalctl", "--since=24 hours ago", "--no-pager", "-o", "short-iso", "-n", "10000", "-u", "ssh.service", "-u", "sshd.service")
+	if err != nil || !hasSSHRecords(lines) {
+		if authLines, authErr := readAuthLogs(); authErr == nil && hasSSHRecords(authLines) {
+			lines = authLines
+		} else if err != nil {
+			*notices = append(*notices, "SSH authentication history unavailable: LinuxLens could not read ssh.service/sshd.service from the system journal or /var/log/auth.log.")
+			return result
+		}
 	}
 	result.Available = true
 	byIP := map[string]*SSHIP{}
@@ -87,30 +93,27 @@ func collectSSH(ctx context.Context, notices *[]string) SSHActivity {
 			event.Method = match[1]
 			event.User = match[2]
 			event.IP = match[3]
-			result.Successful++
 		case failedSSH.MatchString(line):
 			match = failedSSH.FindStringSubmatch(line)
 			event.Result = "failed"
 			event.Method = match[1]
 			event.User = match[2]
 			event.IP = match[3]
-			result.Failed++
-		case invalidSSH.MatchString(line):
-			match = invalidSSH.FindStringSubmatch(line)
-			event.Result = "failed"
-			event.Method = "invalid user"
-			event.User = match[1]
-			event.IP = match[2]
-			result.Failed++
 		default:
 			continue
 		}
 		if net.ParseIP(event.IP) == nil {
 			continue
 		}
-		parts := strings.Fields(line)
-		if len(parts) > 0 {
-			event.Time = parts[0]
+		stamp, recent := sshLineTime(line, time.Now())
+		if !recent {
+			continue
+		}
+		event.Time = stamp
+		if event.Result == "successful" {
+			result.Successful++
+		} else {
+			result.Failed++
 		}
 		stat := byIP[event.IP]
 		if stat == nil {
@@ -146,6 +149,15 @@ func collectSSH(ctx context.Context, notices *[]string) SSHActivity {
 	return result
 }
 
+func hasSSHRecords(lines []string) bool {
+	for _, line := range lines {
+		if acceptedSSH.MatchString(line) || failedSSH.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
 func collectWeb(notices *[]string) WebActivity {
 	result := WebActivity{WindowHours: 24, ByIP: []WebIP{}, Sources: []string{}}
 	patterns := []string{"/var/log/nginx/access.log*", "/var/log/apache2/access.log*", "/var/log/httpd/access_log*"}
@@ -166,6 +178,7 @@ func collectWeb(notices *[]string) WebActivity {
 	}
 	cutoff := time.Now().Add(-24 * time.Hour)
 	counts := map[string]*WebIP{}
+	clientFacts := map[string]map[string]int{}
 	bytesRead := int64(0)
 	foundReadable := false
 	for _, path := range files {
@@ -217,6 +230,11 @@ func collectWeb(notices *[]string) WebActivity {
 			if stat == nil {
 				stat = &WebIP{IP: ip}
 				counts[ip] = stat
+				clientFacts[ip] = map[string]int{}
+			}
+			if len(m) > 4 && m[4] != "" {
+				browser, device := ClientDetails(m[4])
+				clientFacts[ip][browser+"\x00"+device]++
 			}
 			stat.Requests++
 			result.TotalRequests++
@@ -242,7 +260,19 @@ func collectWeb(notices *[]string) WebActivity {
 		*notices = append(*notices, "HTTP request counts are limited to 32 MiB of recent access-log data per collection.")
 	}
 	result.Available = true
-	for _, stat := range counts {
+	for ip, stat := range counts {
+		best, most := "", 0
+		for fact, n := range clientFacts[ip] {
+			if n > most {
+				best, most = fact, n
+			}
+		}
+		if best != "" {
+			parts := strings.SplitN(best, "\x00", 2)
+			stat.Browser, stat.Device = parts[0], parts[1]
+		} else {
+			stat.Browser, stat.Device = "Not in access log", "Not in access log"
+		}
 		result.ByIP = append(result.ByIP, *stat)
 	}
 	sort.Slice(result.ByIP, func(i, j int) bool { return result.ByIP[i].Requests > result.ByIP[j].Requests })
@@ -250,4 +280,119 @@ func collectWeb(notices *[]string) WebActivity {
 		result.ByIP = result.ByIP[:50]
 	}
 	return result
+}
+
+func readAuthLogs() ([]string, error) {
+	files, _ := filepath.Glob("/var/log/auth.log*")
+	if len(files) == 0 {
+		return nil, fmt.Errorf("no auth.log files found")
+	}
+	lines := []string{}
+	readable := false
+	remaining := int64(32 << 20)
+	for _, path := range files {
+		if remaining <= 0 {
+			break
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		var reader io.Reader = f
+		var gz *gzip.Reader
+		if strings.HasSuffix(path, ".gz") {
+			gz, err = gzip.NewReader(f)
+			if err != nil {
+				f.Close()
+				continue
+			}
+			reader = gz
+		}
+		readable = true
+		scanner := bufio.NewScanner(io.LimitReader(reader, remaining))
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			line := scanner.Text()
+			lines = append(lines, line)
+			remaining -= int64(len(line))
+		}
+		if gz != nil {
+			gz.Close()
+		}
+		f.Close()
+	}
+	if !readable {
+		return nil, fmt.Errorf("auth.log files are not readable")
+	}
+	return lines, nil
+}
+
+func sshLineTime(line string, now time.Time) (string, bool) {
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return "", false
+	}
+	cutoff := now.Add(-24 * time.Hour)
+	if stamp, err := time.Parse(time.RFC3339Nano, fields[0]); err == nil {
+		return stamp.Local().Format("2006-01-02 15:04:05"), !stamp.Before(cutoff)
+	}
+	if len(fields) >= 3 {
+		value := strings.Join(fields[:3], " ")
+		stamp, err := time.ParseInLocation("Jan 2 15:04:05 2006", fmt.Sprintf("%s %d", value, now.Year()), now.Location())
+		if err == nil && stamp.After(now.Add(time.Hour)) {
+			stamp = stamp.AddDate(-1, 0, 0)
+		}
+		if err == nil {
+			return stamp.Format("2006-01-02 15:04:05"), !stamp.Before(cutoff)
+		}
+	}
+	return fields[0], false
+}
+
+func ClientDetails(ua string) (browser, device string) {
+	lower := strings.ToLower(ua)
+	switch {
+	case strings.Contains(lower, "edg/"):
+		browser = "Edge"
+	case strings.Contains(lower, "opr/") || strings.Contains(lower, "opera"):
+		browser = "Opera"
+	case strings.Contains(lower, "firefox/"):
+		browser = "Firefox"
+	case strings.Contains(lower, "chrome/") || strings.Contains(lower, "crios/"):
+		browser = "Chrome"
+	case strings.Contains(lower, "safari/"):
+		browser = "Safari"
+	case strings.Contains(lower, "curl/"):
+		browser = "curl"
+	case strings.Contains(lower, "wget/"):
+		browser = "wget"
+	default:
+		browser = "Other / unknown"
+	}
+	var osName string
+	switch {
+	case strings.Contains(lower, "android"):
+		osName = "Android"
+	case strings.Contains(lower, "iphone") || strings.Contains(lower, "ipad") || strings.Contains(lower, "ios"):
+		osName = "iOS"
+	case strings.Contains(lower, "windows"):
+		osName = "Windows"
+	case strings.Contains(lower, "mac os") || strings.Contains(lower, "macintosh"):
+		osName = "macOS"
+	case strings.Contains(lower, "cros"):
+		osName = "ChromeOS"
+	case strings.Contains(lower, "linux"):
+		osName = "Linux"
+	default:
+		osName = "Unknown OS"
+	}
+	switch {
+	case strings.Contains(lower, "ipad") || strings.Contains(lower, "tablet"):
+		device = "Tablet · " + osName
+	case strings.Contains(lower, "mobile") || strings.Contains(lower, "iphone") || strings.Contains(lower, "android"):
+		device = "Mobile · " + osName
+	default:
+		device = "Desktop/other · " + osName
+	}
+	return browser, device
 }
