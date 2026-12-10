@@ -88,7 +88,9 @@ The overview identifies the server and summarizes its current CPU, memory, stora
 
 ### Users & logins
 
-Shows sessions that are active now, local accounts with login shells, and successful or failed SSH authentication events from the last 24 hours. A remote IP in the session list is the source reported by Linux; it does not identify the person or their device by itself.
+Shows current login sessions with the username, terminal, login time, idle time, login PID, and source reported by Linux. It also lists current process names attached to each terminal, without command arguments. This is a snapshot of terminal activity: it cannot show commands that already finished, files read, or every network request. A remote source address does not identify the person, device name, operating system, or SSH client by itself.
+
+The successful and failed SSH history covers the last 24 hours. Its IP totals count parsed events in that window, while the detail table shows up to the 100 most recent rows. These historical attempts are separate from the current-session list. Remote source ports and public-key fingerprints are shown when the system journal includes them.
 
 SSH history is read from the system journal, with `/var/log/auth.log` as a fallback. The service is given read access to the system journal and the `adm` group so these readings work on standard Ubuntu and Debian installations.
 

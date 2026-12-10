@@ -17,11 +17,14 @@ import (
 )
 
 type SSHEvent struct {
-	Time   string `json:"time"`
-	User   string `json:"user"`
-	IP     string `json:"ip"`
-	Result string `json:"result"`
-	Method string `json:"method"`
+	Time          string `json:"time"`
+	User          string `json:"user"`
+	IP            string `json:"ip"`
+	SourcePort    string `json:"sourcePort"`
+	Result        string `json:"result"`
+	Method        string `json:"method"`
+	KeyType       string `json:"keyType"`
+	KeyFingerprint string `json:"keyFingerprint"`
 }
 type SSHIP struct {
 	IP         string `json:"ip"`
@@ -61,6 +64,8 @@ type ActivityData struct {
 
 var acceptedSSH = regexp.MustCompile(`Accepted ([^ ]+) for ([^ ]+) from ([^ ]+)`)
 var failedSSH = regexp.MustCompile(`Failed ([^ ]+) for (?:invalid user )?([^ ]+) from ([^ ]+)`)
+var sshSourcePort = regexp.MustCompile(`\bport ([0-9]+)\b`)
+var sshKeyFingerprint = regexp.MustCompile(`ssh2:\s*([A-Za-z0-9_-]+)\s+(SHA256:[A-Za-z0-9+/=]+)`)
 var accessLogLine = regexp.MustCompile(`^(\S+) \S+ \S+ \[([^]]+)\] "[^"]*" (\d{3})\b(?: \d+ "[^"]*" "([^"]*)")?`)
 
 func collectActivity(ctx context.Context) ActivityData {
@@ -101,6 +106,13 @@ func collectSSH(ctx context.Context, notices *[]string) SSHActivity {
 			event.IP = match[3]
 		default:
 			continue
+		}
+		if port := sshSourcePort.FindStringSubmatch(line); len(port) == 2 {
+			event.SourcePort = port[1]
+		}
+		if key := sshKeyFingerprint.FindStringSubmatch(line); len(key) == 3 {
+			event.KeyType = key[1]
+			event.KeyFingerprint = key[2]
 		}
 		if net.ParseIP(event.IP) == nil {
 			continue

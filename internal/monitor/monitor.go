@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -34,6 +35,24 @@ type Account struct {
 	Name  string `json:"name"`
 	UID   string `json:"uid"`
 	Shell string `json:"shell"`
+}
+type Session struct {
+	User               string           `json:"user"`
+	Terminal           string           `json:"terminal"`
+	LoginTime          string           `json:"loginTime"`
+	Idle               string           `json:"idle"`
+	PID                string           `json:"pid"`
+	Source             string           `json:"source"`
+	Raw                string           `json:"raw"`
+	ProcessesAvailable bool             `json:"processesAvailable"`
+	Processes          []SessionProcess `json:"processes"`
+}
+type SessionProcess struct {
+	PID     string `json:"pid"`
+	User    string `json:"user"`
+	State   string `json:"state"`
+	Elapsed string `json:"elapsed"`
+	Command string `json:"command"`
 }
 type Peer struct {
 	IP          string   `json:"ip"`
@@ -65,7 +84,7 @@ type Snapshot struct {
 	Disks           []Disk           `json:"disks"`
 	Processes       []Process        `json:"processes"`
 	Accounts        []Account        `json:"accounts"`
-	Sessions        []string         `json:"sessions"`
+	Sessions        []Session        `json:"sessions"`
 	Peers           []Peer           `json:"peers"`
 	Network         []Network        `json:"network"`
 	FailedServices  []string         `json:"failedServices"`
@@ -96,10 +115,53 @@ func command(ctx context.Context, name string, args ...string) ([]string, error)
 	}
 	return strings.Split(s, "\n"), nil
 }
+
+var sessionSource = regexp.MustCompile(`\(([^)]+)\)\s*$`)
+var safeTerminal = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+
+func collectSessions(ctx context.Context, lines []string) []Session {
+	sessions := make([]Session, 0, len(lines))
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) < 6 {
+			continue
+		}
+		session := Session{
+			User:      fields[0],
+			Terminal:  fields[1],
+			LoginTime: fields[2] + " " + fields[3],
+			Idle:      fields[4],
+			PID:       fields[5],
+			Raw:       strings.TrimSpace(line),
+			Processes: []SessionProcess{},
+		}
+		if match := sessionSource.FindStringSubmatch(line); len(match) == 2 {
+			session.Source = match[1]
+		}
+		if safeTerminal.MatchString(session.Terminal) {
+			rows, err := command(ctx, "ps", "-t", session.Terminal, "-o", "pid=,user=,stat=,etime=,comm=")
+			if err == nil {
+				session.ProcessesAvailable = true
+				for _, row := range rows {
+					parts := strings.Fields(row)
+					if len(parts) < 5 {
+						continue
+					}
+					session.Processes = append(session.Processes, SessionProcess{
+						PID: parts[0], User: parts[1], State: parts[2], Elapsed: parts[3], Command: strings.Join(parts[4:], " "),
+					})
+				}
+			}
+		}
+		sessions = append(sessions, session)
+	}
+	return sessions
+}
+
 func (c *Collector) Collect(ctx context.Context, forceActivity bool) Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	s := Snapshot{Time: time.Now(), CPUs: runtime.NumCPU(), CPU: -1, Disks: []Disk{}, Processes: []Process{}, Accounts: []Account{}, Sessions: []string{}, Peers: []Peer{}, Network: []Network{}, FailedServices: []string{}, ServiceFailures: []ServiceFailure{}, Notices: []string{}}
+	s := Snapshot{Time: time.Now(), CPUs: runtime.NumCPU(), CPU: -1, Disks: []Disk{}, Processes: []Process{}, Accounts: []Account{}, Sessions: []Session{}, Peers: []Peer{}, Network: []Network{}, FailedServices: []string{}, ServiceFailures: []ServiceFailure{}, Notices: []string{}}
 	s.Host, _ = os.Hostname()
 	s.Kernel = read("/proc/sys/kernel/osrelease")
 	for _, line := range strings.Split(read("/etc/os-release"), "\n") {
@@ -165,10 +227,11 @@ func (c *Collector) Collect(ctx context.Context, forceActivity bool) Snapshot {
 			s.Accounts = append(s.Accounts, Account{v[0], v[2], v[6]})
 		}
 	}
-	var err error
-	s.Sessions, err = command(ctx, "who", "-u")
+	sessionLines, err := command(ctx, "who", "-u")
 	if err != nil {
 		s.Notices = append(s.Notices, "Login sessions unavailable: who could not run.")
+	} else {
+		s.Sessions = collectSessions(ctx, sessionLines)
 	}
 	services, e := command(ctx, "systemctl", "--failed", "--no-legend", "--plain", "--no-pager")
 	if e != nil {
