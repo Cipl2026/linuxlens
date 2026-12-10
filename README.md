@@ -8,7 +8,7 @@ LinuxLens shows whether a machine is busy, how much memory and disk space it has
 
 LinuxLens must run **on the Linux machine you want to monitor**. It is designed for Linux distributions that use `systemd` and `/proc`, such as Ubuntu and Debian.
 
-If the server has no desktop or browser, that is okay: run LinuxLens on the server and view it from your own computer using the SSH tunnel instructions below. Starting LinuxLens on macOS only shows a local preview; it does not collect readings from a Linux server. Windows is not a supported monitoring host.
+If the server has no desktop or browser, that is okay: run LinuxLens on the server and open its dashboard link from your own computer. Starting LinuxLens on macOS only shows a local preview; it does not collect readings from a Linux server. Windows is not a supported monitoring host.
 
 ## Quick install on Ubuntu or Debian
 
@@ -34,13 +34,9 @@ Check that the service started:
 sudo systemctl status linuxlens --no-pager
 ```
 
-The installer keeps LinuxLens listening on the server's local address (`127.0.0.1:9070`) and sets it to start automatically after a reboot. To open the dashboard from your own computer, create an SSH tunnel there:
+The installer sets LinuxLens to start automatically after a reboot and prints the dashboard token once. Open `http://SERVER_PUBLIC_IP:9070` in your browser, replace `SERVER_PUBLIC_IP` with the server's public IP, then enter username `linuxlens` and the password/token printed by the installer. Save the token somewhere safe.
 
-```sh
-ssh -N -L 9071:127.0.0.1:9070 USERNAME@SERVER_ADDRESS
-```
-
-Keep that terminal open and visit [http://127.0.0.1:9071](http://127.0.0.1:9071) in your browser. Replace `USERNAME` and `SERVER_ADDRESS` with your Linux login and server address.
+If your cloud provider uses a network firewall, allow inbound TCP port `9070` there. The installer also adds a UFW allow rule when UFW is already active.
 
 The checkout-based installer builds from source; the direct `curl` installer uses the latest published release. If you are installing from source, the installer may use `apt` to install Go when it is missing. It does not install Make.
 
@@ -91,9 +87,13 @@ Keep this terminal open while you use the dashboard. On a Linux computer with a 
 
 LinuxLens normally runs as your current Linux account and does not need `sudo`.
 
-## 3. View a remote server from your computer
+## View a remote server from your computer
 
-Use this when LinuxLens is running on a server that you connect to over SSH. You will use **two terminal windows**: one to keep LinuxLens running on the server, and one to create a secure connection from your own computer.
+The installer opens the dashboard on port `9070` and protects it with a random token. Visit `http://SERVER_PUBLIC_IP:9070` and sign in with username `linuxlens` and the token printed during install. If the page does not load, check that TCP port `9070` is allowed in the server's cloud firewall and UFW.
+
+### Optional: use an SSH tunnel instead
+
+An SSH tunnel keeps port `9070` private and avoids exposing the dashboard port publicly. Use two terminal windows: one to keep LinuxLens running on the server, and one on your own computer for the tunnel.
 
 ### Terminal 1: start LinuxLens on the server
 
@@ -220,13 +220,13 @@ LinuxLens is read-only: it does not restart services, edit system settings, or c
 
 ## Keep the dashboard private
 
-By default, LinuxLens listens only on `127.0.0.1:9070`. For remote access, use the SSH tunnel above. This keeps the monitoring port off the public network.
+When run manually, LinuxLens listens only on `127.0.0.1:9070`. The installer configures the systemd service to listen on port `9070` on the server's network interfaces and creates a random token for HTTP Basic authentication. You can view that token in `/etc/linuxlens/linuxlens.env` as root.
 
-LinuxLens can listen on another network address, but remote listening requires a token of at least 24 characters. The browser connection uses HTTP, so do not expose the port directly to the public internet. Prefer the SSH tunnel, or use a properly configured HTTPS proxy on a trusted network.
+The direct link uses plain HTTP, which does not encrypt the token or dashboard traffic. For an internet-facing server, put HTTPS in front of LinuxLens or use the SSH tunnel option above. Keep the token private and restrict port `9070` in your cloud firewall to the IP addresses that need access.
 
 ## Troubleshooting
 
-**The browser says “connection refused.”** Check that LinuxLens is still running in the server terminal. If you are connecting remotely, check that the SSH tunnel is also still running and that you opened `http://127.0.0.1:9071` on your own computer.
+**The browser says “connection refused.”** Check that LinuxLens is active with `sudo systemctl status linuxlens --no-pager`. Then check that inbound TCP port `9070` is allowed by the server's firewall and cloud provider firewall. The address is `http://SERVER_PUBLIC_IP:9070`.
 
 **The terminal says “Permission denied” when starting LinuxLens.** Run the matching `chmod +x` command, then try starting the binary again.
 

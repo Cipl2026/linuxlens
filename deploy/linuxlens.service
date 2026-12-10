@@ -5,7 +5,8 @@ After=network.target
 [Service]
 Type=simple
 DynamicUser=yes
-ExecStart=/usr/local/bin/linuxlens -listen 127.0.0.1:9070
+EnvironmentFile=/etc/linuxlens/linuxlens.env
+ExecStart=/usr/local/bin/linuxlens -listen 0.0.0.0:9070
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

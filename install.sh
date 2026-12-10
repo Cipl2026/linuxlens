@@ -4,6 +4,8 @@ set -Eeuo pipefail
 APP_NAME="linuxlens"
 INSTALL_PATH="/usr/local/bin/linuxlens"
 SERVICE_PATH="/etc/systemd/system/linuxlens.service"
+CONFIG_DIR="/etc/linuxlens"
+ENV_PATH="/etc/linuxlens/linuxlens.env"
 PORT="9070"
 
 say() { printf 'LinuxLens: %s\n' "$*"; }
@@ -89,6 +91,17 @@ fi
 chmod 0755 "$TMP_DIR/linuxlens"
 install -o root -g root -m 0755 "$TMP_DIR/linuxlens" "$INSTALL_PATH"
 
+install -d -o root -g root -m 0750 "$CONFIG_DIR"
+TOKEN=""
+if [[ -f "$ENV_PATH" ]]; then
+  TOKEN="$(sed -n 's/^LINUXLENS_TOKEN=//p' "$ENV_PATH" | head -n 1)"
+fi
+if [[ ${#TOKEN} -lt 24 ]]; then
+  TOKEN="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+  printf 'LINUXLENS_TOKEN=%s\n' "$TOKEN" > "$TMP_DIR/linuxlens.env"
+  install -o root -g root -m 0600 "$TMP_DIR/linuxlens.env" "$ENV_PATH"
+fi
+
 cat > "$SERVICE_PATH" <<'UNIT'
 [Unit]
 Description=LinuxLens server monitoring
@@ -97,7 +110,8 @@ After=network.target
 [Service]
 Type=simple
 DynamicUser=yes
-ExecStart=/usr/local/bin/linuxlens -listen 127.0.0.1:9070
+EnvironmentFile=/etc/linuxlens/linuxlens.env
+ExecStart=/usr/local/bin/linuxlens -listen 0.0.0.0:9070
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
@@ -123,8 +137,19 @@ else
   systemctl enable --now "$APP_NAME.service"
 fi
 
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+  if ufw allow "$PORT/tcp" >/dev/null; then
+    say "Allowed TCP port ${PORT} through UFW."
+  else
+    say "Could not update UFW. Allow inbound TCP port ${PORT} in your firewall."
+  fi
+fi
+
 say "Installed and started as a systemd service."
 say "Check status with: sudo systemctl status linuxlens --no-pager"
-say "From your own computer, open a tunnel: ssh -N -L 9071:127.0.0.1:${PORT} YOUR_USER@YOUR_SERVER"
-say "Then open http://127.0.0.1:9071 in your browser."
+say "Open http://YOUR_SERVER_PUBLIC_IP:${PORT} in your browser."
+say "Dashboard username: linuxlens"
+say "Dashboard password/token (save this): ${TOKEN}"
+say "If your cloud provider has a network firewall, allow inbound TCP port ${PORT} there too."
+say "For public internet access, use HTTPS in front of this HTTP service; the token is not encrypted by plain HTTP."
 say "The service runs with restricted permissions; SSH journal and web log readings may show as unavailable."
