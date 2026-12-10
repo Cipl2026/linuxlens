@@ -333,8 +333,14 @@ func sshLineTime(line string, now time.Time) (string, bool) {
 		return "", false
 	}
 	cutoff := now.Add(-24 * time.Hour)
-	if stamp, err := time.Parse(time.RFC3339Nano, fields[0]); err == nil {
-		return stamp.Local().Format("2006-01-02 15:04:05"), !stamp.Before(cutoff)
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		"2006-01-02T15:04:05.999999999-0700",
+		"2006-01-02T15:04:05-0700",
+	} {
+		if stamp, err := time.Parse(layout, fields[0]); err == nil {
+			return stamp.Local().Format("2006-01-02 15:04:05"), !stamp.Before(cutoff)
+		}
 	}
 	if len(fields) >= 3 {
 		value := strings.Join(fields[:3], " ")
