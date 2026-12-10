@@ -10,7 +10,41 @@ LinuxLens must run **on the Linux machine you want to monitor**. It is designed 
 
 If the server has no desktop or browser, that is okay: run LinuxLens on the server and view it from your own computer using the SSH tunnel instructions below. Starting LinuxLens on macOS only shows a local preview; it does not collect readings from a Linux server. Windows is not a supported monitoring host.
 
-## 1. Download LinuxLens
+## Quick install on Ubuntu or Debian
+
+If you have not downloaded the project onto your server yet, run these commands in the server terminal:
+
+```sh
+git clone https://github.com/Cipl2026/linuxlens.git
+cd linuxlens
+sudo ./install.sh
+```
+
+The installer detects the server's CPU architecture, builds the program, installs it as a restricted systemd service, and starts it. If Go is missing, it installs Go using Ubuntu/Debian's package manager. You do not have to install Make or type separate build commands.
+
+If a GitHub Release has already been published, you can install its prebuilt binary directly without cloning the project or building it. This command downloads the latest release for the server's architecture and sets up the same systemd service:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Cipl2026/linuxlens/main/install.sh | sudo bash -s -- Cipl2026/linuxlens
+```
+
+Check that the service started:
+
+```sh
+sudo systemctl status linuxlens --no-pager
+```
+
+The installer keeps LinuxLens listening on the server's local address (`127.0.0.1:9070`) and sets it to start automatically after a reboot. To open the dashboard from your own computer, create an SSH tunnel there:
+
+```sh
+ssh -N -L 9071:127.0.0.1:9070 USERNAME@SERVER_ADDRESS
+```
+
+Keep that terminal open and visit [http://127.0.0.1:9071](http://127.0.0.1:9071) in your browser. Replace `USERNAME` and `SERVER_ADDRESS` with your Linux login and server address.
+
+The checkout-based installer builds from source; the direct `curl` installer uses the latest published release. If you are installing from source, the installer may use `apt` to install Go when it is missing. It does not install Make.
+
+## Manual download and run
 
 Open [the latest release](../../releases/latest) and find the **Assets** section. Download the file that matches the Linux machine you want to monitor:
 
@@ -29,7 +63,7 @@ Choose `amd64` if it prints `x86_64`. Choose `arm64` if it prints `aarch64` or `
 
 > If the release page has no binary files yet, build them yourself with [Build from source](#build-from-source). A release needs to be published with these files attached before the download links are available.
 
-## 2. Start LinuxLens on Linux
+## Run the downloaded file
 
 Open a terminal on the Linux machine. Go to the folder where you downloaded the file. For example, if it is in `Downloads`:
 
@@ -129,15 +163,15 @@ The dashboard refreshes every 10 seconds. Resource chart history is held in memo
 
 ## Build from source
 
-You can build the Linux downloads yourself on Linux or macOS. Install **Go 1.22 or newer** and `make`. On the GitHub repository page, click **Code → HTTPS → Copy URL**, then use that URL here:
+You can build the Linux downloads yourself on Linux or macOS. Install **Go 1.22 or newer** and `make`. Clone the repository:
 
 ```sh
-git clone https://github.com/OWNER/REPOSITORY.git
-cd REPOSITORY
+git clone https://github.com/Cipl2026/linuxlens.git
+cd linuxlens
 make linux
 ```
 
-Replace `OWNER/REPOSITORY` and `REPOSITORY` with the names from the copied URL. The build creates both Linux binaries in the `dist/` folder:
+The build creates both Linux binaries in the `dist/` folder:
 
 ```text
 dist/linuxlens-linux-amd64
@@ -158,6 +192,17 @@ To build and run directly on a Linux computer instead:
 make build
 ./dist/linuxlens
 ```
+
+### Publish a release (project maintainers)
+
+The GitHub Actions workflow builds both Linux binaries and attaches them to a release whenever a version tag is pushed. After pushing your code to GitHub, create and push a version tag:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+When the workflow completes, the release assets will be available on the [Releases page](../../releases). The one-command installer above can then download them.
 
 ## Why a reading may be unavailable
 
