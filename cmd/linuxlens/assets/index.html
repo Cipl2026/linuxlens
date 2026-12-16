@@ -120,7 +120,7 @@
     </article>
     <article>
       <h2>Where is this server?</h2>
-      <p>From the cloud provider’s own instance metadata when available. LinuxLens does not guess location from IP addresses.</p>
+      <p>LinuxLens asks, in order: an administrator setting, the cloud provider’s metadata, GeoClue (if already running and allowed), and an IP lookup only if an administrator turned it on. It never guesses, and the time zone is not treated as a location.</p>
       <div id="location-source"></div>
       <div id="location"></div>
     </article>

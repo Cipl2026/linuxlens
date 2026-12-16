@@ -140,13 +140,34 @@ type Thermal struct {
 	Readings []TempReading `json:"readings"`
 }
 
-// Location is where the server runs, as far as it can be known without guessing.
+// Location is where the server runs, as far as it can be known without
+// guessing. It comes from the first source in the resolver order that answers.
 type Location struct {
-	Provider string `json:"provider"` // e.g. "Amazon Web Services"; empty when not detected
-	Region   string `json:"region"`   // empty when unknown
-	Zone     string `json:"zone"`
-	Method   string `json:"method"` // cloud-metadata, hardware-info, none
-	Detail   string `json:"detail"`
+	Kind        string          `json:"kind"`      // administrator, cloud-region, geoclue, ip-estimate, none
+	KindLabel   string          `json:"kindLabel"` // e.g. "Cloud region", "GeoClue estimate ±3 km"
+	Source      string          `json:"source"`    // where the answer came from
+	CollectedAt time.Time       `json:"collectedAt"`
+	Provider    string          `json:"provider"` // cloud provider from hardware (DMI) info; empty when not detected
+	Region      string          `json:"region"`   // cloud region, empty when unknown
+	Zone        string          `json:"zone"`
+	Place       string          `json:"place"`               // administrator text, IP-estimate place, or GeoClue description
+	Country     string          `json:"country"`             // ISO code when the source reports one
+	Latitude    *float64        `json:"latitude,omitempty"`  // rounded per LINUXLENS_LOCATION_PRECISION; nil when hidden
+	Longitude   *float64        `json:"longitude,omitempty"` // rounded the same way
+	Decimals    int             `json:"decimals"`            // decimals kept in Latitude/Longitude
+	AccuracyM   float64         `json:"accuracyMeters"`      // reported accuracy radius; 0 when not reported
+	Approximate bool            `json:"approximate"`         // true for GeoClue and IP estimates
+	External    string          `json:"external,omitempty"`  // external service contacted, if any
+	Detail      string          `json:"detail"`
+	Checked     []LocationCheck `json:"checked"` // every source, in resolver order
+}
+
+// LocationCheck records what one location source did during the last lookup.
+type LocationCheck struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Status string `json:"status"` // used, no-result, failed, disabled, not-applicable, skipped
+	Detail string `json:"detail"`
 }
 
 // Packages summarises operating-system package updates.

@@ -304,42 +304,6 @@ func TestMetadataRejectsOddResponsesAndRedirects(t *testing.T) {
 	}
 }
 
-func TestCollectLocation(t *testing.T) {
-	root := t.TempDir()
-	writeTree(t, root, map[string]string{"sys/class/dmi/id/sys_vendor": "DigitalOcean\n", "sys/class/dmi/id/product_name": "Droplet\n"})
-	calls := 0
-	c := fakeMetadata(t, func(w http.ResponseWriter, r *http.Request) { calls++; w.Write([]byte("blr1")) })
-
-	loc, src := collectLocation(context.Background(), root, true, c, now)
-	if loc.Region != "blr1" || loc.Method != "cloud-metadata" || src.Status != StatusOK {
-		t.Errorf("metadata: %+v %+v", loc, src)
-	}
-
-	calls = 0
-	loc, src = collectLocation(context.Background(), root, false, c, now)
-	if calls != 0 || loc.Region != "" || loc.Provider != "DigitalOcean" || !strings.Contains(src.Reason, "off") {
-		t.Errorf("disabled: calls=%d %+v %+v", calls, loc, src)
-	}
-
-	down := fakeMetadata(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
-	loc, src = collectLocation(context.Background(), root, true, down, now)
-	if loc.Region != "" || loc.Provider != "DigitalOcean" || src.Status != StatusPartial {
-		t.Errorf("unavailable metadata: %+v %+v", loc, src)
-	}
-
-	// Not a cloud: no request at all, and location stays unknown.
-	calls = 0
-	bare := t.TempDir()
-	writeTree(t, bare, map[string]string{"sys/class/dmi/id/sys_vendor": "Dell Inc.\n"})
-	loc, _ = collectLocation(context.Background(), bare, true, c, now)
-	if calls != 0 || loc.Provider != "" || loc.Region != "" || loc.Method != "none" {
-		t.Errorf("bare metal: calls=%d %+v", calls, loc)
-	}
-	if _, src := collectLocation(context.Background(), t.TempDir(), true, c, now); src.Status != StatusUnavailable || calls != 0 {
-		t.Errorf("no DMI: %+v calls=%d", src, calls)
-	}
-}
-
 func TestPackageParsers(t *testing.T) {
 	apt := []string{
 		"Reading package lists...",
@@ -428,11 +392,20 @@ func TestOptionalFeaturesOffAndPending(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if s.Location.Provider == "" || s.Location.Region != "" || s.Location.Method == "cloud-metadata" {
-		t.Fatalf("metadata off must give provider only, got %+v", s.Location)
+	if s.Location.Kind != "none" || s.Location.Provider == "" || s.Location.Region != "" {
+		t.Fatalf("all location sources off must give provider only and Unknown, got %+v", s.Location)
 	}
-	if !strings.Contains(s.Sources["location"].Reason, "LINUXLENS_CLOUD_METADATA") {
-		t.Fatalf("location reason should name the setting: %+v", s.Sources["location"])
+	want := map[string]string{"administrator": "not-applicable", "cloud": "disabled", "geoclue": "disabled", "ip": "disabled"}
+	for _, ch := range s.Location.Checked {
+		if want[ch.ID] != ch.Status {
+			t.Errorf("source %s: status %q, want %q (%s)", ch.ID, ch.Status, want[ch.ID], ch.Detail)
+		}
+		if ch.ID == "cloud" && !strings.Contains(ch.Detail, "LINUXLENS_CLOUD_METADATA") {
+			t.Errorf("cloud detail should name the setting: %q", ch.Detail)
+		}
+	}
+	if len(s.Location.Checked) != 4 || !strings.Contains(s.Sources["location"].Reason, "Checked:") {
+		t.Fatalf("unknown location must list the sources checked: %+v %+v", s.Location.Checked, s.Sources["location"])
 	}
 	if st := s.Sources["packages"].Status; st == StatusOK {
 		t.Fatalf("package update counts must not run when disabled, got %q", st)

@@ -6,13 +6,17 @@ LinuxLens never restarts services, changes firewall rules or edits server settin
 
 ## Install
 
-Run on the server you want to monitor. Go, git and build tools are **not** needed: the installer downloads a prebuilt binary for your CPU and verifies its SHA-256 checksum.
+Run on the Linux server you want to monitor. A published release installs a prebuilt binary and verifies its SHA-256 checksum; Go is not needed for that route.
+
+### Install the latest published release
 
 ```sh
 curl -fsSL https://github.com/Cipl2026/linuxlens/releases/latest/download/install.sh -o install.sh
 less install.sh          # optional: read it first
 sudo bash install.sh
 ```
+
+If the `curl` command returns **404**, no GitHub release has been published yet. Use the source-checkout steps below instead.
 
 On a first install it asks who should be able to open the dashboard (see [Access and security](#access-and-security)). For scripts, pass the answer instead:
 
@@ -31,23 +35,39 @@ ssh          ok          systemd journal
 web          unavailable access logs | No Nginx or Apache access log was found ...
 ```
 
-### Upgrade, pin a version, uninstall
+### Upgrade to the latest release
+
+Run this on the server from its LinuxLens checkout:
 
 ```sh
-sudo bash install.sh                     # upgrade to the latest release; settings are kept
+cd ~/linuxlens-source
+git pull --ff-only
+sudo ./install.sh
+```
+
+The installer downloads and verifies the latest published release, then restarts the service. If no release has been published yet, it builds from the updated checkout. Existing settings are kept; there is no separate restart command.
+
+### Pin a version or uninstall
+
+```sh
 sudo bash install.sh --version v1.2.0    # install a specific release
 sudo bash install.sh --uninstall         # remove service and binary (keeps /etc/linuxlens)
 sudo bash install.sh --uninstall --purge # also remove settings
 ```
 
-### Build from source (optional)
+### Install from source (use this if the release URL returns 404)
 
 ```sh
-git clone https://github.com/Cipl2026/linuxlens.git && cd linuxlens
-sudo bash install.sh --from-source
+sudo apt update
+sudo apt install -y git curl ca-certificates
+git clone https://github.com/Cipl2026/linuxlens.git linuxlens-source
+cd linuxlens-source
+sudo bash ./install.sh --from-source
 ```
 
-If the server's Go is missing or older than the version in `go.mod`, the installer downloads a temporary Go toolchain from go.dev, checks its SHA-256, uses it for this build only and deletes it afterwards. The installer also falls back to a source build automatically when it runs from a checkout and no release can be downloaded.
+These package commands are for Ubuntu/Debian. On other systemd-based distributions, install `git`, `curl`, and CA certificates with that distribution's package manager, then run the `git clone` and installer commands. The installer downloads a temporary Go toolchain if the server's Go is missing or older than the version in `go.mod`, verifies its SHA-256, and removes it after the build.
+
+During first-time setup, choose **1** for an SSH tunnel, or **3** and enter the office computer's IP address for direct access from that IP. The server's own IP is not the client IP.
 
 ## Access and security
 
@@ -66,7 +86,7 @@ Built-in protections:
 - **No firewall changes by default.** The installer prints the exact UFW or firewalld command instead. `--open-firewall` adds rules **only** for the `--allow` addresses, never for "anywhere". Older installers ran `ufw allow 9070/tcp`; the installer warns if that rule still exists (`sudo ufw delete allow 9070/tcp` removes it).
 - **Forced refresh is rate-limited** (one full re-read per 15 seconds), so visitors cannot make the server re-scan logs continuously.
 - The dashboard is plain HTTP. Over the internet, prefer an SSH tunnel or VPN. If you put it behind a TLS reverse proxy, bind LinuxLens to `127.0.0.1` and add any sign-in at the proxy.
-- Optional extra layer, enforced by systemd: `sudo systemctl edit linuxlens` and add `IPAddressDeny=any` plus `IPAddressAllow=localhost 203.0.113.5`. This also blocks the outbound internet checks unless you allow their targets or set `LINUXLENS_PROBES=false`, and the cloud location lookup unless you add `169.254.169.254` to `IPAddressAllow`.
+- Optional extra layer, enforced by systemd: `sudo systemctl edit linuxlens` and add `IPAddressDeny=any` plus `IPAddressAllow=localhost 203.0.113.5`. This also blocks the outbound internet checks unless you allow their targets or set `LINUXLENS_PROBES=false`, and the cloud location lookup unless you add `169.254.169.254` (Alibaba Cloud: `100.100.100.200`) to `IPAddressAllow`. If you enable IP geolocation, allow ipinfo.io's addresses too or leave it off.
 
 ## Settings
 
@@ -80,7 +100,11 @@ Settings live in `/etc/linuxlens/linuxlens.env` and survive upgrades. After edit
 | `LINUXLENS_WEB_LOGS` | standard Nginx/Apache paths | Comma-separated access-log globs. |
 | `LINUXLENS_PROBES` | `true` | DNS and internet checks, once a minute. |
 | `LINUXLENS_DNS_PROBE` / `LINUXLENS_TCP_PROBE` | `example.com` / `1.1.1.1:443` | Targets of those checks. |
-| `LINUXLENS_CLOUD_METADATA` | `true` | Ask the cloud provider's link-local metadata service (`169.254.169.254`) for region and zone, every 6 hours. Only used when the hardware identifies a known provider. |
+| `LINUXLENS_CLOUD_METADATA` | `true` | Ask the cloud provider's fixed metadata address (`169.254.169.254`, or `100.100.100.200` on Alibaba Cloud) for region and zone, every 6 hours. Only used when the hardware identifies a known provider. |
+| `LINUXLENS_LOCATION` | empty | Your own description of where the server is. Used before any other location source. |
+| `LINUXLENS_GEOCLUE` | `true` | Ask GeoClue2 for an estimate, only if it is already running and configured to allow LinuxLens (see Server location). |
+| `LINUXLENS_IP_GEOLOCATION` | `off` | `ipinfo` sends the server's public IP to ipinfo.io once a day for a city-level estimate. |
+| `LINUXLENS_LOCATION_PRECISION` | `coarse` | Coordinates shown: `hidden`, `coarse` (about 11 km) or `accuracy` (as reported, at most about 110 m). |
 | `LINUXLENS_PACKAGE_UPDATES` | `true` | Count pending OS updates with a read-only simulation, every 6 hours. Last-refresh and last-install times are still shown when this is off. |
 
 The same options exist as flags (`linuxlens -help`).
@@ -94,7 +118,7 @@ The same options exist as flags (`linuxlens -help`).
 | Users & logins: history | SSH sign-ins over 24 hours: **successful**, **failed** (wrong password or key) and **rejected** (unknown users, scanners, connections closed before authentication) | systemd journal, falling back to `/var/log/auth.log` or `/var/log/secure` | `systemd-journal` group (set in the service) |
 | IPs & internet | Listening ports, current TCP connections (inbound/outbound), traffic rate, link state, speed, packet, error and drop counters per interface, DNS and internet checks | `/proc/net`, `/sys/class/net` | Nothing special |
 | IPs & internet: website | Requests, 4xx/5xx, bots and scripts, top client IPs and paths (query strings removed) | Nginx/Apache access logs, read incrementally | Readable logs (see below) |
-| Hardware & health | CPU temperature and other sensors, server location (provider, region, zone), processor model and frequency, load explained against the CPU count, OS update counts, last boot and uptime | `/sys/class/hwmon`, `/sys/class/thermal`, `/sys/class/dmi/id`, cloud metadata, `/proc/cpuinfo`, `/proc/stat`, apt/dnf | Nothing special (see below) |
+| Hardware & health | CPU temperature and other sensors, server location (administrator setting, cloud region, GeoClue estimate or opt-in IP estimate), processor model and frequency, load explained against the CPU count, OS update counts, last boot and uptime | `/sys/class/hwmon`, `/sys/class/thermal`, `/sys/class/dmi/id`, cloud metadata, GeoClue2 (D-Bus), `/proc/cpuinfo`, `/proc/stat`, apt/dnf | Nothing special (see below) |
 | Apps & services | Failed systemd units with a priority; programs grouped by name with total memory | `systemctl --failed` (falls back to the systemd journal), `/proc` | systemd |
 
 Each section shows its source and when it was read. When something is unavailable, the page says why and what to check, and **Overview → Reading notes** lists the status of every source.
@@ -107,11 +131,46 @@ The overview only gets a few rows (location, CPU temperature, package updates, u
 
 - **CPU temperature** comes from the kernel's sensor drivers in `/sys/class/hwmon`, plus `/sys/class/thermal` zones that are not already covered. A reading is called "CPU" only when its driver is known to measure the processor (`coretemp`, `k10temp`, `zenpower`, `cpu_thermal`, `x86_pkg_temp`). Other sensors (NVMe drives, chipset, ACPI zones) are listed with their own names; a generic ACPI zone is never labelled as the CPU. Values outside 0.5–126.5 °C are treated as broken and skipped. Per-core readings are summarised as the hottest core. **High** and **critical** appear only when the sensor reports its own limits (high = at its "max", or within 10 °C of its critical limit); without limits the reading shows "No limit reported" and never a warning. Each value is one sample, so a short spike under load is normal.
 - **Why temperature is "Not detected" on cloud VMs**: the physical CPU belongs to the provider, and almost no cloud hypervisor (EC2, GCP, Azure, DigitalOcean, Hetzner Cloud…) passes its sensors to the guest. This is expected and is not a fault.
-- **Location** is read only from the provider's own instance metadata service at the fixed link-local address `169.254.169.254`, and only when `/sys/class/dmi/id` identifies a supported provider (AWS with IMDSv2 tokens, Google Cloud, Azure, DigitalOcean, Oracle Cloud, Hetzner). Requests bypass any proxy, never follow redirects, time out after 2 seconds and accept only short plain values. The address cannot be configured. On other machines location shows **Unknown**: LinuxLens does not guess from IP addresses and makes no request to geolocation services. Region is the provider's data-centre area, not a street address. Set `LINUXLENS_CLOUD_METADATA=false` to show only the provider name.
+- **Location**: see [Server location](#server-location) below.
 - **Processor** model and counts come from `/proc/cpuinfo`; frequency from `/sys/devices/system/cpu/*/cpufreq` when the kernel exposes it, otherwise the nominal speed in `/proc/cpuinfo` (common on VMs).
 - **Load** is shown next to the logical CPU count: a 1-minute load equal to the count means every CPU is busy on average.
 - **Package updates** run `apt-get -s upgrade` (a simulation that changes nothing and needs no lock) or `dnf/yum -C check-update` (cached metadata only, no downloads). LinuxLens never refreshes package lists, so counts are only as fresh as the last `apt update`/`dnf makecache`, and that time is shown. On RHEL-family systems the cache is often root-only; the page then explains that counts are unavailable and still shows the last install time.
 - **Boot time** is `btime` in `/proc/stat`.
+
+### Server location
+
+LinuxLens tries these sources **in this order** and uses the first that answers. A source that is off, not installed or failing never stops the next one; sources after the answer are not contacted. If none answers, the location is **Unknown** and the page lists every source checked and why each gave nothing. LinuxLens never guesses.
+
+| # | Source | Shown as | Needs | Network |
+|---|---|---|---|---|
+| 1 | `LINUXLENS_LOCATION` (administrator setting) | "Administrator configured" | Set the variable, e.g. `LINUXLENS_LOCATION="Frankfurt DC, rack 12"` (printable text, up to 100 characters). LinuxLens does not verify it. | None |
+| 2 | Cloud provider metadata | "Cloud region" (OpenStack: "Cloud availability zone") | A provider recognised from `/sys/class/dmi/id`: AWS (IMDSv2 token), Google Cloud, Azure, DigitalOcean, Oracle Cloud, Hetzner Cloud, Akamai/Linode (metadata token), Vultr, Alibaba Cloud (hardened-mode token, `100.100.100.200`), OpenStack. On by default (`LINUXLENS_CLOUD_METADATA`). | Only to the fixed link-local metadata address: no proxy, no redirects, 2-second timeout, small plain-text answers only. No request at all on machines that are not a recognised cloud VM. |
+| 3 | GeoClue2 over the system D-Bus | "GeoClue estimate ±3 km" | GeoClue already installed, **running**, and configured to allow LinuxLens (below). LinuxLens never starts GeoClue. On by default (`LINUXLENS_GEOCLUE`), so it does nothing until an administrator allows it. | None from LinuxLens. GeoClue's own sources may use an online service (for example Wi-Fi lookups), depending on its configuration. |
+| 4 | IP geolocation | "IP-based estimate (approximate)" | **Off by default.** `LINUXLENS_IP_GEOLOCATION=ipinfo` | Sends the server's public IP address to `ipinfo.io` at most once a day. The result is a city/region/country guess for the network, often wrong by a city or more and misleading behind VPNs and some clouds. Coordinates from it are never shown. |
+
+The system **time zone** is shown next to the location as a hint only; it is never used as the location.
+
+**Coordinates.** Only GeoClue gives coordinates. They are rounded on the server before they reach the browser, according to `LINUXLENS_LOCATION_PRECISION`:
+
+- `coarse` (default): at most one decimal place, about 11 km, and fewer when GeoClue reports a worse accuracy.
+- `accuracy`: as many decimals as the reported accuracy supports, at most three (about 110 m).
+- `hidden`: never show coordinates; the page shows only that an approximate position exists and its accuracy.
+
+GeoClue results are always labelled as estimates with GeoClue's reported accuracy, never as GPS or exact.
+
+**Allowing GeoClue.** GeoClue holds every request until an authorisation "agent" exists for the requesting user. Desktops have one; servers do not. When allowed, LinuxLens registers as the agent **for its own `linuxlens` user only**, and approves only itself. GeoClue accepts that only for IDs on its agent whitelist. As root, create `/etc/geoclue/conf.d/90-linuxlens.conf`, copying your current whitelist from `/etc/geoclue/geoclue.conf` and adding `linuxlens`:
+
+```ini
+[agent]
+whitelist=geoclue-demo-agent;gnome-shell;io.elementary.desktop.agent-geoclue2;sm.puri.Phosh;lipstick;linuxlens
+
+[linuxlens]
+allowed=true
+system=true
+users=
+```
+
+Then `sudo systemctl restart geoclue` (GeoClue before 2.7, for example on Ubuntu 22.04, reads only `/etc/geoclue/geoclue.conf`: make the same changes in that file). Nothing in the LinuxLens service sandbox changes: D-Bus is already reachable through `AF_UNIX`. Without this configuration the page says GeoClue does not allow LinuxLens and shows these steps. Location lookups run at start-up and every 6 hours; a GeoClue lookup gives up after about 20 seconds.
 
 ### Service user
 
@@ -152,7 +211,7 @@ sudo systemd-analyze security linuxlens                # sandbox score
 - **SSH history unavailable or partial**: `sudo journalctl -u linuxlens -n 50`; make sure the unit still has `SupplementaryGroups=systemd-journal`. Journal retention also limits how far back history goes.
 - **Website requests unavailable**: see the distribution notes above, or set `LINUXLENS_WEB_LOGS`.
 - **Failed services partial, with a D-Bus error**: re-run the installer so the service uses the `linuxlens` user instead of `DynamicUser`, then `sudo systemctl restart linuxlens`. Check `systemctl status dbus.socket` if the error says the bus does not exist.
-- **Location partial**: the metadata service did not answer within 2 seconds. Check that an `IPAddressDeny` drop-in or a host firewall does not block `169.254.169.254`, and on AWS that IMDS is enabled (hop limit 1 is fine).
+- **Location partial**: a source failed; Hardware & health lists each source and why. For cloud metadata: the service did not answer within 2 seconds. Check that an `IPAddressDeny` drop-in or a host firewall does not block `169.254.169.254`, and on AWS that IMDS is enabled (hop limit 1 is fine).
 - **Package updates partial**: the package tool could not run as the `linuxlens` user (common with root-only dnf caches). Counts stay unavailable; nothing else is affected.
 
 ## Development

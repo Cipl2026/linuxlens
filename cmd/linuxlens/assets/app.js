@@ -38,7 +38,21 @@ const duration = seconds => {
 };
 const celsius = c => Number.isFinite(c) ? `${c.toFixed(1)} °C` : '—';
 const tempStatusLabel = s => ({normal: 'Normal', high: 'High (near the sensor’s limit)', critical: 'At or above the sensor’s critical limit', 'no-threshold': 'No limit reported'}[s] || '—');
-const locationText = loc => !loc || (!loc.provider && !loc.region) ? 'Unknown' : loc.region ? `${loc.provider} · ${loc.region}` : `${loc.provider} · region unknown`;
+const coordText = loc => loc && Number.isFinite(loc.latitude) && Number.isFinite(loc.longitude)
+  ? `${loc.latitude.toFixed(loc.decimals || 0)}, ${loc.longitude.toFixed(loc.decimals || 0)}` : '';
+const roundingText = d => ['about 111 km', 'about 11 km', 'about 1 km', 'about 110 m'][d] || '';
+// The main answer for "where is this server?"; never invented, "Unknown" when no source answered.
+const locationHeadline = loc => {
+  if (!loc) return 'Unknown';
+  switch (loc.kind) {
+    case 'administrator': case 'ip-estimate': return loc.place || 'Unknown';
+    case 'cloud-region': return loc.region ? (loc.zone ? `${loc.region} (${loc.zone})` : loc.region) : loc.zone ? `Zone ${loc.zone}` : 'Unknown';
+    case 'geoclue': return coordText(loc) ? `Near ${coordText(loc)}` : 'Approximate position (coordinates hidden)';
+    default: return 'Unknown';
+  }
+};
+const locationText = loc => !loc || !loc.kind || loc.kind === 'none' || loc.kind === 'pending' ? 'Unknown' : `${locationHeadline(loc)} · ${loc.kindLabel}`;
+const checkStatus = {used: 'Used', 'no-result': 'No answer', failed: 'Failed', disabled: 'Off', 'not-applicable': 'Not available here', skipped: 'Not needed'};
 
 const pages = {
   overview: ['Server overview', 'Your server at a glance.', 'Understand what is working, what needs attention, and what to check next.'],
@@ -287,7 +301,8 @@ function renderHardware(s, supported, src, unavailable) {
     metric('CPU temperature', !supported ? '—' : thermal.cpu ? celsius(thermal.cpu.celsius) : pending('thermal') ? 'Checking…' : 'Not detected',
       thermal.cpu ? `${thermal.cpu.label} · ${tempStatusLabel(thermal.cpu.status)}` : 'Many cloud VMs do not expose CPU temperature.', null,
       thermal.cpu && (thermal.cpu.status === 'high' || thermal.cpu.status === 'critical') ? 'Check cooling' : '') +
-    metric('Location', !supported ? '—' : pending('location') ? 'Checking…' : loc.region || 'Unknown', loc.provider ? `${loc.provider}${loc.method === 'cloud-metadata' ? ' · from cloud metadata' : ' · from hardware info'}` : 'Not a recognised cloud VM.') +
+    metric('Location', !supported ? '—' : pending('location') ? 'Checking…' : locationHeadline(loc),
+      pending('location') ? 'Looking up…' : loc.kind && loc.kind !== 'none' ? `${loc.kindLabel}${loc.provider ? ` · ${loc.provider}` : ''}` : 'No source reported a location.') +
     metric('Load per CPU core', perCore === null ? '—' : perCore.toFixed(2), perCore === null ? 'Load average unavailable.' : `1-minute load ${load[0].toFixed(2)} across ${s.cpus} logical CPUs.`, null, perCore !== null && perCore > 1.5 ? 'Busy' : '') +
     metric('Up for', supported ? duration(s.uptime) : '—', validTime(s.bootTime) ? `Last boot ${dateOf(s.bootTime)}` : 'Boot time unavailable.');
 
@@ -302,10 +317,19 @@ function renderHardware(s, supported, src, unavailable) {
 
   // Location.
   $('location-source').innerHTML = sourceLine(src.location);
-  $('location').innerHTML = !supported ? unavailable('Location', 'location') : pending('location') ? empty('Checking…', 'Location is looked up once at start-up and every few hours.', 'PENDING')
-    : row('Provider', loc.provider || 'Not detected') + row('Region', loc.region || 'Unknown') + row('Zone', loc.zone || '—') +
-      row('How this was found', loc.method === 'cloud-metadata' ? 'Cloud provider metadata (reliable)' : loc.method === 'hardware-info' ? 'Hardware info only (provider, not region)' : 'Not determined') +
-      `<p class="footnote">${esc(loc.detail || '')} The region is the provider’s data-centre area, not a street address.</p>`;
+  const checked = loc.checked || [];
+  $('location').innerHTML = !supported ? unavailable('Location', 'location') : pending('location') ? empty('Checking…', 'Location is looked up at start-up and every few hours.', 'PENDING')
+    : row('Location', locationHeadline(loc)) +
+      row('Type and accuracy', loc.kind && loc.kind !== 'none' ? loc.kindLabel : 'Unknown: no source answered') +
+      row('Looked up', validTime(loc.collectedAt) ? `${dateOf(loc.collectedAt)} (${ago(loc.collectedAt)})` : '—') +
+      row('Cloud provider (from hardware)', loc.provider || 'Not detected') +
+      (loc.kind === 'cloud-region' ? row('Region', loc.region || 'Not reported') + row('Zone', loc.zone || 'Not reported') : '') +
+      (coordText(loc) ? row('Coordinates (rounded)', `${coordText(loc)} · ${roundingText(loc.decimals)}`) : '') +
+      (loc.external ? row('External lookup', `Yes: this server’s public IP was sent to ${loc.external}`) : '') +
+      row('Time zone (hint only)', `${s.timeZone || 'Unknown'}; not used as a location`) +
+      (loc.detail ? `<p class="footnote">${esc(loc.detail)}</p>` : '') +
+      (checked.length ? `<h3>Sources checked, in order</h3><ol class="source-checks">` + checked.map(c =>
+        `<li><div><b>${esc(c.name)}</b><small>${esc(c.detail || '')}</small></div>${badge(checkStatus[c.status] || c.status, c.status === 'used' ? 'good' : c.status === 'failed' ? 'warn' : 'neutral')}</li>`).join('') + '</ol>' : '');
 
   // Processor.
   $('hardware-source').innerHTML = sourceLine(src.hardware);
@@ -445,7 +469,10 @@ function sample() {
     time: now, version: 'v1.0.0 (example)', bootTime: new Date(Date.now() - 1044540000).toISOString(),
     cpuInfo: {model: 'Intel(R) Xeon(R) Platinum 8375C', logical: 4, cores: 2, sockets: 1, currentMHz: 2900, maxMHz: 3500, freqSource: '/proc/cpuinfo'},
     thermal: {cpu: {label: 'CPU package', kind: 'cpu', celsius: 54, critical: 100, high: 80, status: 'normal'}, readings: [{label: 'CPU package', kind: 'cpu', celsius: 54, critical: 100, high: 80, status: 'normal'}, {label: 'NVMe drive', kind: 'drive', celsius: 39, critical: 85, status: 'normal'}]},
-    location: {provider: 'Amazon Web Services (EC2)', region: 'ap-south-1', zone: 'ap-south-1a', method: 'cloud-metadata', detail: 'Reported by the instance metadata service.'},
+    location: {kind: 'cloud-region', kindLabel: 'Cloud region', source: 'Amazon Web Services (EC2) instance metadata (169.254.169.254)', collectedAt: new Date(Date.now() - 2 * 3600000).toISOString(),
+      provider: 'Amazon Web Services (EC2)', region: 'ap-south-1', zone: 'ap-south-1a', detail: 'Reported by the Amazon Web Services (EC2) instance metadata service. A region is the provider’s data-centre area, not a street address.',
+      checked: [{name: 'Administrator setting (LINUXLENS_LOCATION)', status: 'not-applicable', detail: 'Not set.'}, {name: 'Cloud provider metadata', status: 'used', detail: 'Region ap-south-1.'},
+        {name: 'GeoClue2 (system D-Bus)', status: 'skipped', detail: 'Not needed: an earlier source answered.'}, {name: 'IP geolocation', status: 'skipped', detail: 'Not needed: an earlier source answered.'}]},
     packages: {manager: 'apt', updates: 12, security: 3, listsRefreshed: new Date(Date.now() - 86400000).toISOString(), lastChange: new Date(Date.now() - 9 * 86400000).toISOString()}, timeZone: 'UTC (UTC+00:00)', host: 'production-web-01 · EXAMPLE', os: 'Ubuntu 24.04 LTS', kernel: '6.8.0-example', cpus: 4, cpu: 23.4, uptime: 1044540, load: '0.82 0.61 0.44',
     memory: {total: 8589934592, available: 3489660928, swapTotal: 2147483648, swapFree: 2147483648},
     disks: [{mount: '/', fsType: 'ext4', total: 107374182400, free: 12884901888, inodesTotal: 6553600, inodesFree: 5100000}, {mount: '/data', total: 214748364800, free: 150323855360, inodesTotal: 13107200, inodesFree: 13000000}],

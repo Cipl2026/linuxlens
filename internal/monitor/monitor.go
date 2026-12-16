@@ -37,6 +37,17 @@ type Config struct {
 	CloudMetadata bool
 	// PackageUpdates allows read-only package-manager simulations to count updates.
 	PackageUpdates bool
+	// Location is the administrator's own description of where the server is
+	// (LINUXLENS_LOCATION). When set it is used before any other source.
+	Location string
+	// GeoClue allows asking GeoClue2 on the system D-Bus, only if it is already
+	// running and its configuration allows LinuxLens.
+	GeoClue bool
+	// IPGeolocation names an external IP geolocation service ("ipinfo"), or
+	// is empty/"off" (default). It sends the server's public IP to that service.
+	IPGeolocation string
+	// LocationPrecision is hidden, coarse (default) or accuracy.
+	LocationPrecision string
 	// SlowInterval is how often location and package checks repeat.
 	SlowInterval time.Duration
 }
@@ -57,6 +68,11 @@ func (c Config) withDefaults() Config {
 	if c.ActivityInterval <= 0 {
 		c.ActivityInterval = time.Minute
 	}
+	switch c.LocationPrecision {
+	case PrecisionHidden, PrecisionAccuracy:
+	default:
+		c.LocationPrecision = PrecisionCoarse
+	}
 	if c.SlowInterval <= 0 {
 		c.SlowInterval = 6 * time.Hour
 	}
@@ -76,6 +92,8 @@ type Collector struct {
 	packages    Packages
 	packagesSrc Source
 	metadata    *metadataClient
+	geoclue     *geoclueLocator
+	ipLocator   *ipLocator
 
 	cpuTotal, cpuIdle uint64
 
@@ -101,7 +119,28 @@ func NewCollector(cfg Config) *Collector {
 		locationSrc: Source{Status: StatusPending, Reason: "Checking where this server runs…"},
 		packagesSrc: Source{Status: StatusPending, Reason: "Checking for package updates…"},
 		packages:    Packages{Updates: -1, Security: -1},
+		location:    Location{Kind: "pending"},
+		geoclue:     &geoclueLocator{enabled: cfg.GeoClue, precision: cfg.LocationPrecision, dial: dialSystemBus},
+		ipLocator:   newIPLocator(strings.ToLower(strings.TrimSpace(cfg.IPGeolocation))),
 	}
+}
+
+// locate runs the location resolver in its documented order.
+func (c *Collector) locate(ctx context.Context, now time.Time) (Location, Source) {
+	d := readDMI(c.root)
+	provider := ""
+	if p, ok := detectProvider(d); ok {
+		provider = p.Name
+	}
+	sources := []locationSource{
+		adminSource(c.cfg.Location),
+		{ID: "cloud", Name: "Cloud provider metadata", Locate: func(ctx context.Context) locResult {
+			return cloudLocate(ctx, d, c.cfg.CloudMetadata, c.metadata)
+		}},
+		c.geoclue.source(),
+		c.ipLocator.source(),
+	}
+	return resolveLocation(ctx, sources, provider, now)
 }
 
 // StartBackground runs the slow, infrequent checks (cloud location, package
@@ -109,7 +148,7 @@ func NewCollector(cfg Config) *Collector {
 func (c *Collector) StartBackground(ctx context.Context) {
 	run := func() {
 		now := time.Now()
-		loc, locSrc := collectLocation(ctx, c.root, c.cfg.CloudMetadata, c.metadata, now)
+		loc, locSrc := c.locate(ctx, now)
 		c.slowMu.Lock()
 		c.location, c.locationSrc = loc, locSrc
 		c.slowMu.Unlock()

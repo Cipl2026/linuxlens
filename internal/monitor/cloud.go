@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,9 +14,12 @@ import (
 	"time"
 )
 
-// Cloud metadata services answer only on these fixed link-local addresses.
-// They are never taken from configuration or user input.
-const linkLocalMetadata = "http://169.254.169.254"
+// Cloud metadata services answer only on these fixed addresses, documented by
+// each provider. They are never taken from configuration or user input.
+const (
+	linkLocalMetadata = "http://169.254.169.254"
+	alibabaMetadata   = "http://100.100.100.200" // Alibaba Cloud ECS
+)
 
 type cloudProvider struct {
 	ID   string
@@ -103,13 +107,13 @@ var metadataValue = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,128}$`)
 // metadataClient talks to a provider's instance metadata service with short
 // timeouts, no proxy and no redirects.
 type metadataClient struct {
-	base string
-	http *http.Client
+	base, alibabaBase string
+	http              *http.Client
 }
 
 func newMetadataClient() *metadataClient {
 	return &metadataClient{
-		base: linkLocalMetadata,
+		base: linkLocalMetadata, alibabaBase: alibabaMetadata,
 		http: &http.Client{
 			Timeout: 2 * time.Second,
 			Transport: &http.Transport{
@@ -125,7 +129,11 @@ func newMetadataClient() *metadataClient {
 }
 
 func (m *metadataClient) do(ctx context.Context, method, path string, headers map[string]string) (string, http.Header, error) {
-	req, err := http.NewRequestWithContext(ctx, method, m.base+path, nil)
+	return m.doAt(ctx, m.base, method, path, headers, 1024)
+}
+
+func (m *metadataClient) doAt(ctx context.Context, base, method, path string, headers map[string]string, limit int64) (string, http.Header, error) {
+	req, err := http.NewRequestWithContext(ctx, method, base+path, nil)
 	if err != nil {
 		return "", nil, err
 	}
@@ -137,9 +145,12 @@ func (m *metadataClient) do(ctx context.Context, method, path string, headers ma
 		return "", nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return "", nil, err
+	}
+	if int64(len(body)) > limit {
+		return "", nil, errors.New("response too large")
 	}
 	if resp.StatusCode != http.StatusOK {
 		return "", resp.Header, fmt.Errorf("HTTP %d", resp.StatusCode)
@@ -148,7 +159,11 @@ func (m *metadataClient) do(ctx context.Context, method, path string, headers ma
 }
 
 func (m *metadataClient) value(ctx context.Context, path string, headers map[string]string) (string, error) {
-	v, _, err := m.do(ctx, http.MethodGet, path, headers)
+	return m.valueAt(ctx, m.base, path, headers)
+}
+
+func (m *metadataClient) valueAt(ctx context.Context, base, path string, headers map[string]string) (string, error) {
+	v, _, err := m.doAt(ctx, base, http.MethodGet, path, headers, 1024)
 	if err != nil {
 		return "", err
 	}
@@ -210,6 +225,49 @@ func (m *metadataClient) region(ctx context.Context, p cloudProvider) (region, z
 		}
 		region, _ = m.value(ctx, "/hetzner/v1/metadata/region", nil)
 		return region, zone, nil
+	case "linode": // Akamai Metadata service: token first, plain-text "key: value" lines
+		token, _, err := m.do(ctx, http.MethodPut, "/v1/token", map[string]string{"Metadata-Token-Expiry-Seconds": "60"})
+		if err != nil || !metadataValue.MatchString(token) {
+			return "", "", fmt.Errorf("metadata token: %w", errOrEmpty(err))
+		}
+		body, _, err := m.doAt(ctx, m.base, http.MethodGet, "/v1/instance", map[string]string{"Metadata-Token": token, "Accept": "text/plain"}, 16<<10)
+		if err != nil {
+			return "", "", err
+		}
+		for _, line := range strings.Split(body, "\n") {
+			if k, v, ok := strings.Cut(line, ":"); ok && strings.TrimSpace(k) == "region" {
+				if v = strings.TrimSpace(v); metadataValue.MatchString(v) {
+					return v, "", nil
+				}
+			}
+		}
+		return "", "", errors.New("no region in instance metadata")
+	case "vultr":
+		region, err = m.value(ctx, "/v1/region/regioncode", nil)
+		return region, "", err
+	case "alibaba": // hardened mode: session token first
+		token, _, err := m.doAt(ctx, m.alibabaBase, http.MethodPut, "/latest/api/token", map[string]string{"X-aliyun-ecs-metadata-token-ttl-seconds": "60"}, 1024)
+		if err != nil || !metadataValue.MatchString(token) {
+			return "", "", fmt.Errorf("metadata token: %w", errOrEmpty(err))
+		}
+		h := map[string]string{"X-aliyun-ecs-metadata-token": token}
+		if region, err = m.valueAt(ctx, m.alibabaBase, "/latest/meta-data/region-id", h); err != nil {
+			return "", "", err
+		}
+		zone, _ = m.valueAt(ctx, m.alibabaBase, "/latest/meta-data/zone-id", h)
+		return region, zone, nil
+	case "openstack": // OpenStack reports an availability zone only, not a region
+		body, _, err := m.doAt(ctx, m.base, http.MethodGet, "/openstack/latest/meta_data.json", nil, 256<<10)
+		if err != nil {
+			return "", "", err
+		}
+		var md struct {
+			AvailabilityZone string `json:"availability_zone"`
+		}
+		if json.Unmarshal([]byte(body), &md) != nil || !metadataValue.MatchString(md.AvailabilityZone) {
+			return "", "", errors.New("unexpected response")
+		}
+		return "", md.AvailabilityZone, nil
 	}
 	return "", "", errors.New("no supported metadata service for this provider")
 }
@@ -221,41 +279,51 @@ func errOrEmpty(err error) error {
 	return errors.New("empty token")
 }
 
-// collectLocation detects the provider from DMI and, when allowed, asks the
-// provider's metadata service for the region.
-func collectLocation(ctx context.Context, root string, useMetadata bool, client *metadataClient, now time.Time) (Location, Source) {
-	d := readDMI(root)
+// cloudLocate is the cloud-metadata location source. It runs only when the
+// hardware (DMI) identifies a supported provider, so ordinary servers never
+// send a metadata request.
+func cloudLocate(ctx context.Context, d dmiInfo, enabled bool, client *metadataClient) locResult {
 	p, found := detectProvider(d)
 	if !found {
-		loc := Location{Method: "none", Detail: "No cloud provider was recognised from this machine's hardware information."}
-		if hv := hypervisorName(d); hv != "" {
-			loc.Detail = hv + "; no supported cloud provider was recognised."
-		}
-		src := ok("/sys/class/dmi/id", now)
-		src.Reason = "Location unknown: not a recognised cloud VM. LinuxLens does not guess location from IP addresses."
+		why := "Hardware information does not identify a supported cloud provider."
 		if d == (dmiInfo{}) {
-			src = unavailable("/sys/class/dmi/id", "This machine exposes no hardware (DMI) information, so the provider cannot be identified.", "Location is shown as Unknown rather than guessed.", now)
+			why = "This machine exposes no hardware (DMI) information, so no cloud provider can be identified."
+		} else if hv := hypervisorName(d); hv != "" {
+			why = hv + "; no supported cloud provider was recognised."
 		}
-		return loc, src
+		return locResult{status: "not-applicable", detail: why}
 	}
-	loc := Location{Provider: p.Name, Method: "hardware-info", Detail: "Provider identified from hardware (DMI) information."}
-	if !useMetadata {
-		src := ok("/sys/class/dmi/id (metadata lookups turned off)", now)
-		src.Reason = "Region unknown because LINUXLENS_CLOUD_METADATA=off."
-		return loc, src
+	if !enabled {
+		return locResult{status: "disabled", detail: p.Name + " detected, but metadata lookups are off (LINUXLENS_CLOUD_METADATA=false)."}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	region, zone, err := client.region(ctx, p)
-	if err != nil || region == "" {
-		reason := "The provider's metadata service did not return a region"
+	if err != nil || (region == "" && zone == "") {
+		reason := p.Name + " detected, but its metadata service did not return a region"
 		if err != nil {
 			reason += " (" + err.Error() + ")"
 		}
-		return loc, Source{Status: StatusPartial, Source: "/sys/class/dmi/id + " + p.Name + " metadata", Reason: reason + ".",
-			Hint: "Some providers disable or firewall the metadata service. Region is shown as Unknown.", CollectedAt: now}
+		return locResult{status: "failed", detail: reason + ". Some providers disable or firewall the metadata service."}
 	}
-	loc.Region, loc.Zone, loc.Method = region, zone, "cloud-metadata"
-	loc.Detail = "Reported by the " + p.Name + " instance metadata service."
-	return loc, ok(p.Name+" instance metadata (169.254.169.254)", now)
+	addr := "169.254.169.254"
+	if p.ID == "alibaba" {
+		addr = "100.100.100.200"
+	}
+	loc := Location{Kind: "cloud-region", KindLabel: "Cloud region", Region: region, Zone: zone,
+		Source: p.Name + " instance metadata (" + addr + ")", Detail: "Reported by the " + p.Name + " instance metadata service. A region is the provider's data-centre area, not a street address."}
+	if region == "" {
+		loc.KindLabel = "Cloud availability zone"
+		loc.Detail = "Reported by the " + p.Name + " metadata service. OpenStack clouds name availability zones freely, so this may not describe a place."
+	}
+	return locResult{status: "used", loc: loc, detail: "Region " + firstNonEmpty(region, "not reported") + "."}
+}
+
+func firstNonEmpty(v ...string) string {
+	for _, s := range v {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
 }
