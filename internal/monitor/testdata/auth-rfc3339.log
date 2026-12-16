@@ -1,0 +1,3 @@
+2026-12-15T08:00:01.123456+00:00 web sshd-session[3001]: Accepted publickey for deploy from 192.0.2.10 port 52134 ssh2: RSA SHA256:QWERTY
+2026-12-15T08:01:00.000000+00:00 web sshd-session[3002]: Invalid user test from 198.51.100.7 port 40022
+2026-12-15T08:01:01.000000+00:00 web sshd-session[3002]: Disconnected from invalid user test 198.51.100.7 port 40022 [preauth]

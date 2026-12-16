@@ -1,0 +1,368 @@
+// Package server serves the LinuxLens dashboard and JSON API.
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"linuxlens/internal/monitor"
+)
+
+// Options configure access control and refresh behaviour.
+type Options struct {
+	Version string
+	// Allow lists client networks permitted to use the dashboard. Empty means
+	// any client. Loopback clients (SSH tunnels, local reverse proxies) are
+	// always allowed.
+	Allow []*net.IPNet
+	// AllowedHosts are extra Host header names accepted (for example a DNS
+	// name or Tailscale MagicDNS name). IP-literal hosts, localhost and the
+	// machine's hostname are always accepted. "*" accepts any host.
+	AllowedHosts []string
+	// MinForceInterval limits how often ?refresh=1 can trigger a full collection.
+	MinForceInterval time.Duration
+	// Interval between background collections.
+	Interval time.Duration
+}
+
+type dashboardVisit struct {
+	IP        string    `json:"ip"`
+	PageLoads int       `json:"pageLoads"`
+	Browser   string    `json:"browser"`
+	Device    string    `json:"device"`
+	LastSeen  time.Time `json:"lastSeen"`
+}
+
+type historyPoint struct {
+	Time     time.Time      `json:"time"`
+	CPU      float64        `json:"cpu"`
+	Memory   monitor.Memory `json:"memory"`
+	DiskUsed float64        `json:"diskUsed"`
+}
+
+// Server owns the collector, the latest snapshot and the in-memory history.
+type Server struct {
+	opts      Options
+	collector *monitor.Collector
+	assets    fs.FS
+	hostname  string
+
+	collectMu sync.Mutex
+	lastForce time.Time
+
+	mu      sync.RWMutex
+	ready   bool
+	latest  monitor.Snapshot
+	history []historyPoint
+
+	visitsMu sync.Mutex
+	visits   map[string]dashboardVisit
+}
+
+const historySize = 360 // one hour at the default 10 s interval
+
+// New creates a Server. assets must contain index.html, app.js and style.css.
+func New(collector *monitor.Collector, assets fs.FS, opts Options) *Server {
+	if opts.MinForceInterval <= 0 {
+		opts.MinForceInterval = 15 * time.Second
+	}
+	if opts.Interval <= 0 {
+		opts.Interval = 10 * time.Second
+	}
+	host, _ := os.Hostname()
+	return &Server{opts: opts, collector: collector, assets: assets, hostname: strings.ToLower(host), visits: map[string]dashboardVisit{}}
+}
+
+// Collect takes one sample and stores it. It reports whether a forced
+// collection actually ran (false when throttled).
+func (s *Server) Collect(ctx context.Context, force bool) bool {
+	s.collectMu.Lock()
+	defer s.collectMu.Unlock()
+	if force {
+		if !s.lastForce.IsZero() && time.Since(s.lastForce) < s.opts.MinForceInterval {
+			return false
+		}
+		s.lastForce = time.Now()
+	}
+	s.collectLocked(ctx, force)
+	return true
+}
+
+func (s *Server) collectLocked(ctx context.Context, force bool) {
+	c, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	snap := s.collector.Collect(c, force)
+	point := historyPoint{Time: snap.Time, CPU: snap.CPU, Memory: snap.Memory, DiskUsed: -1}
+	for _, d := range snap.Disks {
+		if d.Mount == "/" && d.Total > 0 {
+			point.DiskUsed = 100 * float64(d.Total-d.Free) / float64(d.Total)
+		}
+	}
+	s.mu.Lock()
+	s.ready = true
+	s.latest = snap
+	s.history = append(s.history, point)
+	if len(s.history) > historySize {
+		s.history = append([]historyPoint(nil), s.history[len(s.history)-historySize:]...)
+	}
+	s.mu.Unlock()
+}
+
+// Run collects immediately and then on every interval until ctx ends.
+func (s *Server) Run(ctx context.Context) {
+	s.collectMu.Lock()
+	s.collectLocked(ctx, true)
+	s.collectMu.Unlock()
+	t := time.NewTicker(s.opts.Interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.Collect(ctx, false)
+		}
+	}
+}
+
+// Handler returns the HTTP handler with security headers and access checks.
+func (s *Server) Handler(ctx context.Context) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("refresh") == "1" {
+			if !s.Collect(ctx, true) {
+				w.Header().Set("X-LinuxLens-Refresh", "throttled")
+			}
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		writeJSON(w, s.latest)
+	})
+	mux.HandleFunc("/api/history", func(w http.ResponseWriter, r *http.Request) {
+		var since time.Time
+		if v := r.URL.Query().Get("since"); v != "" {
+			if ms, err := strconv.ParseInt(v, 10, 64); err == nil {
+				since = time.UnixMilli(ms)
+			} else if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+				since = t
+			}
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		out := make([]historyPoint, 0, len(s.history))
+		for _, p := range s.history {
+			if p.Time.After(since) {
+				out = append(out, p)
+			}
+		}
+		writeJSON(w, out)
+	})
+	mux.HandleFunc("/api/visitors", func(w http.ResponseWriter, r *http.Request) {
+		s.visitsMu.Lock()
+		list := make([]dashboardVisit, 0, len(s.visits))
+		for _, v := range s.visits {
+			list = append(list, v)
+		}
+		s.visitsMu.Unlock()
+		sort.Slice(list, func(i, j int) bool { return list[i].LastSeen.After(list[j].LastSeen) })
+		writeJSON(w, list)
+	})
+	mux.HandleFunc("/api/health", s.health)
+	mux.Handle("/", http.FileServer(http.FS(s.assets)))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+		h.Set("Cache-Control", "no-store")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		ip := clientIP(r)
+		if !s.clientAllowed(ip) {
+			log.Printf("refused client %s (not in LINUXLENS_ALLOW)", ip)
+			http.Error(w, "LinuxLens: this address is not allowed to view the dashboard. Add it to LINUXLENS_ALLOW in /etc/linuxlens/linuxlens.env.", http.StatusForbidden)
+			return
+		}
+		if !s.hostAllowed(r.Host) {
+			http.Error(w, "LinuxLens: unrecognised host name. Open the dashboard by IP address, or add this name to LINUXLENS_ALLOWED_HOSTS in /etc/linuxlens/linuxlens.env.", http.StatusMisdirectedRequest)
+			return
+		}
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			s.recordVisit(ip, r.UserAgent())
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") && !s.isReady() {
+			h.Set("Retry-After", "2")
+			http.Error(w, "LinuxLens is starting; the first reading is not ready yet.", http.StatusServiceUnavailable)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) isReady() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ready
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("encode response: %v", err)
+	}
+}
+
+// health reports version and data-source status. ?format=text gives one
+// line per source for the installer and for humans.
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	snap := s.latest
+	s.mu.RUnlock()
+	if r.URL.Query().Get("format") == "text" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprintf(w, "LinuxLens %s on %s\n", s.opts.Version, snap.Host)
+		keys := make([]string, 0, len(snap.Sources))
+		for k := range snap.Sources {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			src := snap.Sources[k]
+			line := fmt.Sprintf("%-12s %-11s %s", k, src.Status, src.Source)
+			if src.Reason != "" {
+				line += " | " + src.Reason
+			}
+			if src.Hint != "" {
+				line += " | " + src.Hint
+			}
+			fmt.Fprintln(w, strings.TrimSpace(line))
+		}
+		return
+	}
+	writeJSON(w, map[string]any{"status": "ok", "version": s.opts.Version, "time": snap.Time, "host": snap.Host, "sources": snap.Sources})
+}
+
+func clientIP(r *http.Request) net.IP {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return net.ParseIP(host)
+}
+
+func (s *Server) clientAllowed(ip net.IP) bool {
+	if len(s.opts.Allow) == 0 {
+		return true
+	}
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	for _, n := range s.opts.Allow {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// hostAllowed blocks DNS-rebinding: a page on an attacker's domain that
+// resolves to this server would send its own domain in the Host header.
+func (s *Server) hostAllowed(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	if host == "" {
+		return false
+	}
+	if net.ParseIP(host) != nil || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if s.hostname != "" && host == s.hostname {
+		return true
+	}
+	for _, allowed := range s.opts.AllowedHosts {
+		allowed = strings.ToLower(strings.TrimSpace(allowed))
+		if allowed == "*" || allowed == host || strings.HasPrefix(allowed, "*.") && strings.HasSuffix(host, allowed[1:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) recordVisit(ip net.IP, ua string) {
+	addr := "unknown"
+	if ip != nil {
+		addr = ip.String()
+	}
+	browser, device := monitor.ClientDetails(ua)
+	key := addr + "\x00" + browser + "\x00" + device
+	s.visitsMu.Lock()
+	defer s.visitsMu.Unlock()
+	v := s.visits[key]
+	v.IP, v.Browser, v.Device = addr, browser, device
+	v.PageLoads++
+	v.LastSeen = time.Now()
+	s.visits[key] = v
+	if len(s.visits) > 50 {
+		oldestKey, oldest := "", time.Time{}
+		for k, old := range s.visits {
+			if k != key && (oldestKey == "" || old.LastSeen.Before(oldest)) {
+				oldestKey, oldest = k, old.LastSeen
+			}
+		}
+		delete(s.visits, oldestKey)
+	}
+}
+
+// ParseCIDRs parses a comma- or space-separated list of IPs and CIDR ranges.
+func ParseCIDRs(list string) ([]*net.IPNet, error) {
+	var out []*net.IPNet
+	for _, item := range splitList(list) {
+		if !strings.Contains(item, "/") {
+			if ip := net.ParseIP(item); ip != nil {
+				if ip.To4() != nil {
+					item += "/32"
+				} else {
+					item += "/128"
+				}
+			}
+		}
+		_, n, err := net.ParseCIDR(item)
+		if err != nil {
+			return nil, fmt.Errorf("invalid address or range %q in allow list", item)
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func splitList(list string) []string {
+	return strings.FieldsFunc(list, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' })
+}
+
+// SplitList is exported for flag parsing in main.
+func SplitList(list string) []string { return splitList(list) }

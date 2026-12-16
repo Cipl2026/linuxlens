@@ -1,13 +1,122 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LinuxLens · Your server, clearly explained</title><link rel="stylesheet" href="/style.css"></head><body>
-<aside><a class="brand" href="#overview"><span class="logo">◎</span> LinuxLens</a><p class="nav-label">SERVER MONITORING</p><nav aria-label="Main navigation"><a href="#overview" data-page="overview">◫ <span>Server overview</span></a><a href="#users" data-page="users">♙ <span>Users & logins</span></a><a href="#network" data-page="network">⇄ <span>IPs & internet</span></a><a href="#resources" data-page="resources">▥ <span>RAM & storage</span></a><a href="#services" data-page="services">⚙ <span>Apps & services</span></a></nav><div class="aside-bottom"><span class="dot"></span> Read-only agent<p>See your server. Understand it.</p></div></aside>
-<main><header><div><span class="breadcrumb">LinuxLens / </span><b id="page-label">Server overview</b></div><div class="header-right"><label class="table-filter" id="table-filter-wrap" hidden><span class="sr-only">Filter current page tables</span><input id="table-filter" type="search" placeholder="Filter this page…" autocomplete="off"><span id="table-filter-count" aria-live="polite"></span></label><span id="updated">Connecting…</span><button id="refresh" class="quiet">↻ Refresh</button></div></header>
-<div id="error" class="banner danger" role="alert" hidden></div><div id="demo-banner" class="banner demo" hidden><strong>EXAMPLE PREVIEW — this is simulated server data.</strong><span>Sample values to help you explore the dashboard.</span><button id="exit-demo">Return to live agent</button></div>
-<section id="preview-banner" class="local-preview" hidden><div class="preview-icon">!</div><div><strong>This dashboard is showing a local preview.</strong><p>Install LinuxLens on the Linux server you want to monitor, then open that server’s dashboard address.</p></div><div class="actions"><a class="button" href="https://github.com/Cipl2026/linuxlens#quick-install-on-ubuntu-or-debian" target="_blank" rel="noopener">Open install steps →</a><button id="show-demo" class="quiet">Explore example dashboard</button></div></section>
-<div class="heading"><div><p class="eyebrow">EVERY NUMBER, EXPLAINED.</p><h1 id="page-title">Your server at a glance.</h1><p id="page-description">Understand what is working, what needs attention, and what to check next.</p></div><span id="mode" class="badge neutral">Connecting</span></div>
-<section class="page" data-view="overview"><div id="summary" class="summary"></div><div id="overview-cards" class="metrics"></div><div class="columns"><article><div class="card-head"><div><h2>What should you check next?</h2><p>Practical next steps based on the latest readings.</p></div><span class="badge neutral">Action list</span></div><div id="actions"></div></article><article><div class="card-head"><div><h2>Server details</h2><p>Which machine is reporting this data?</p></div></div><div id="identity"></div></article></div><article class="question-card"><h2>Find the answer you need</h2><div class="question-links"><a href="#users">Who is logged in? <span>→</span></a><a href="#network">Which IPs are connected? <span>→</span></a><a href="#resources">How much memory and storage are available? <span>→</span></a><a href="#services">Which apps use the most memory? <span>→</span></a></div></article><details class="collection-notes"><summary>Reading notes and unavailable data</summary><ul id="notices"></ul></details></section>
-<section class="page" data-view="users" hidden><div id="user-cards" class="metrics"></div><article><h2>Who is logged in right now?</h2><p>Current sessions reported by Linux, including username, terminal, start time, idle time, login process ID, and source address. A remote source alone cannot prove which protocol or physical device is being used.</p><div id="session-machine"></div><div id="sessions"></div><h3 class="subheading">What is running in each terminal?</h3><p>Shows current process names attached to that terminal, without command arguments. It cannot show completed commands, files read, or every network request.</p><div id="session-processes"></div></article><div class="columns"><article><h2>Local login accounts</h2><p>Local accounts with a login shell. This is not a list of administrators.</p><div id="accounts"></div></article><article><h2>SSH authentication · last 24 hours</h2><p>The IP summary and event list use the same 24-hour journal window. The summary counts parsed events; the detail table shows up to the 100 most recent. Both are separate from the live sessions above.</p><div id="ssh-summary"></div><div id="ssh-ip"></div><div id="ssh-recent"></div></article></div></section>
-<section class="page" data-view="network" hidden><div id="network-cards" class="metrics"></div><article><h2>Browsers accessing this dashboard</h2><p>LinuxLens records the source IP and approximate browser/device from each page load since the service started. Browser details come from the browser's self-reported User-Agent; behind a proxy, the IP shown may be the proxy.</p><div id="dashboard-visitors"></div></article><article><h2>Website requests and client details · last 24 hours</h2><p>Counts come from readable Nginx or Apache access logs. Browser and device are inferred from the User-Agent field when the log format includes it. The logged IP can be a proxy or NAT address.</p><div id="web-summary"></div><div id="web-hits"></div><h2 class="subheading">Current TCP connections</h2><p>These are live network sockets, not website visits. Ports can suggest a service, but a TCP connection does not identify a browser or a person.</p><div id="peers"></div></article><div class="columns"><article><h2>Is the server connected to the internet?</h2><p>DNS resolution and external connectivity are checked separately.</p><div id="connectivity"></div><p class="footnote">A failed probe can also mean the firewall or destination blocked the connection.</p></article></div><article><h2>How much data has been transferred?</h2><p>Cumulative totals since the interface started or reset. These values do not measure current internet speed.</p><div id="interfaces"></div></article></section>
-<section class="page" data-view="resources" hidden><div id="resource-cards" class="metrics"></div><article><h2>Which filesystems are running low on space?</h2><p>Available space on each filesystem.</p><div id="disks"></div></article><div class="columns"><article><h2>Resource usage over time</h2><p>CPU, RAM used, and root disk used · up to one hour since agent startup</p><div class="chart-legend"><span><i class="cpu-key"></i>CPU</span><span><i class="ram-key"></i>RAM used</span><span><i class="disk-key"></i>Root disk used</span></div><div id="chart-wrap"><div class="chart-labels"><span>100%</span><span>50%</span><span>0%</span></div><svg id="chart" viewBox="0 0 600 150" role="img" aria-label="CPU utilization history"></svg></div><p id="chart-note" class="footnote"></p></article><article><h2>What these numbers mean</h2><div class="explanation"><b>CPU</b><p>How busy the processor is. A single spike does not confirm a problem.</p><b>RAM available</b><p>Memory available for new work. Linux also uses memory for caching.</p><b>Storage available</b><p>Disk space available for writing by the user running the agent.</p><b>Swap</b><p>Disk space used as additional memory. Swap usage alone does not confirm a slowdown.</p></div></article></div></section>
-<section class="page" data-view="services" hidden><div class="columns"><article><h2>Which services have failed?</h2><p>Services that systemd currently marks as failed.</p><div id="services"></div></article><article><h2>Which processes use the most memory?</h2><p>The top 12 processes, sorted by resident memory usage.</p><div id="processes"></div></article></div></section>
-<footer><span>LinuxLens · Your server, clearly explained.</span><span>Refresh every 10 seconds · No automatic server changes</span></footer></main><script src="/app.js"></script></body></html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LinuxLens · Your server, clearly explained</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<aside>
+  <a class="brand" href="#overview"><span class="logo">◎</span> LinuxLens</a>
+  <p class="nav-label">SERVER MONITORING</p>
+  <nav aria-label="Main navigation">
+    <a href="#overview" data-page="overview">◫ <span>Server overview</span></a>
+    <a href="#users" data-page="users">♙ <span>Users &amp; logins</span></a>
+    <a href="#network" data-page="network">⇄ <span>IPs &amp; internet</span></a>
+    <a href="#resources" data-page="resources">▥ <span>RAM &amp; storage</span></a>
+    <a href="#services" data-page="services">⚙ <span>Apps &amp; services</span></a>
+  </nav>
+  <div class="aside-bottom"><span class="dot"></span> Read-only agent<p>See your server. Understand it.</p></div>
+</aside>
+<main>
+<header>
+  <div><span class="breadcrumb">LinuxLens / </span><b id="page-label">Server overview</b></div>
+  <div class="header-right">
+    <label class="table-filter" id="table-filter-wrap" hidden><span class="sr-only">Filter current page tables</span><input id="table-filter" type="search" placeholder="Filter this page…" autocomplete="off"><span id="table-filter-count" aria-live="polite"></span></label>
+    <span id="updated" aria-live="polite">Connecting…</span>
+    <button id="refresh" class="quiet">↻ Refresh</button>
+  </div>
+</header>
+<div id="error" class="banner danger" role="alert" hidden></div>
+<div id="demo-banner" class="banner demo" hidden><strong>EXAMPLE PREVIEW — this is simulated server data.</strong><span>Sample values to help you explore the dashboard.</span><button id="exit-demo">Return to live agent</button></div>
+<section id="preview-banner" class="local-preview" hidden>
+  <div class="preview-icon">!</div>
+  <div><strong>This dashboard is showing a local preview.</strong><p>Install LinuxLens on the Linux server you want to monitor, then open that server’s dashboard address.</p></div>
+  <div class="actions"><a class="button" href="https://github.com/Cipl2026/linuxlens#install" target="_blank" rel="noopener">Open install steps →</a><button id="show-demo" class="quiet">Explore example dashboard</button></div>
+</section>
+<div class="heading">
+  <div><p class="eyebrow">EVERY NUMBER, EXPLAINED.</p><h1 id="page-title">Your server at a glance.</h1><p id="page-description">Understand what is working, what needs attention, and what to check next.</p></div>
+  <span id="mode" class="badge neutral">Connecting</span>
+</div>
+
+<section class="page" data-view="overview">
+  <div id="summary" class="summary"></div>
+  <div id="overview-cards" class="metrics"></div>
+  <div class="columns">
+    <article><div class="card-head"><div><h2>What should you check next?</h2><p>Practical next steps based on the latest readings.</p></div><span class="badge neutral">Action list</span></div><div id="actions"></div></article>
+    <article><div class="card-head"><div><h2>Server details</h2><p>Which machine is reporting this data?</p></div></div><div id="identity"></div></article>
+  </div>
+  <article class="question-card"><h2>Find the answer you need</h2><div class="question-links"><a href="#users">Who is logged in, and who tried to? <span>→</span></a><a href="#network">Which ports are open and who is connected? <span>→</span></a><a href="#resources">How much memory and storage are available? <span>→</span></a><a href="#services">Which apps use the most memory? <span>→</span></a></div></article>
+  <details class="collection-notes"><summary id="notes-summary">Reading notes · where each number comes from</summary><ul id="notices"></ul></details>
+</section>
+
+<section class="page" data-view="users" hidden>
+  <div id="user-cards" class="metrics"></div>
+  <article>
+    <h2>Who is signed in right now?</h2>
+    <p>Live sessions reported by Linux. “Connected from” is the address the session reports; it does not prove which device or app is used.</p>
+    <div id="sessions-source"></div>
+    <div id="sessions"></div>
+    <h3 class="subheading">What is running in each terminal?</h3>
+    <p>Program names attached to each terminal, without arguments. Finished commands and files opened are not recorded.</p>
+    <div id="session-processes"></div>
+  </article>
+  <article>
+    <h2>SSH sign-in history · last 24 hours</h2>
+    <p>Past SSH activity from the system logs, separate from the live sessions above. <b>Failed</b> means a wrong password or key for an attempted account. <b>Rejected</b> means the connection ended before any password or key was checked: unknown usernames, scanners, or incompatible clients. On servers that only accept keys, most attacks show up as rejected.</p>
+    <div id="ssh-source"></div>
+    <div id="ssh-summary"></div>
+    <div id="ssh-ip"></div>
+    <div id="ssh-recent"></div>
+  </article>
+  <article><h2>Local login accounts</h2><p>Local accounts with a login shell. This is not a list of administrators.</p><div id="accounts"></div></article>
+</section>
+
+<section class="page" data-view="network" hidden>
+  <div id="network-cards" class="metrics"></div>
+  <article>
+    <h2>Which ports is this server listening on?</h2>
+    <p>Services waiting for connections. “All interfaces” means anyone who can reach the server can try to connect, unless a firewall blocks the port.</p>
+    <div id="listening-source"></div>
+    <div id="listening"></div>
+    <h2 class="subheading">Who is connected right now?</h2>
+    <p id="peers-note">Live network connections, not website visits.</p>
+    <div id="peers"></div>
+  </article>
+  <article>
+    <h2>Website requests · last 24 hours</h2>
+    <p>Counted from Nginx or Apache access logs. Browser and device are guesses from the User-Agent text, and bot detection is approximate. Behind a CDN or proxy, the IP may be the proxy’s unless the web server is set up to log the real client IP.</p>
+    <div id="web-source"></div>
+    <div id="web-summary"></div>
+    <div id="web-hits"></div>
+    <div id="web-paths"></div>
+  </article>
+  <div class="columns">
+    <article><h2>Is the server connected to the internet?</h2><p>DNS and an outbound connection are checked once a minute.</p><div id="connectivity"></div><p class="footnote">A failed check can also mean a firewall or the destination blocked it.</p></article>
+    <article><h2>Browsers viewing this dashboard</h2><p>Page loads since LinuxLens started. Browser details are self-reported by the browser.</p><div id="dashboard-visitors"></div></article>
+  </div>
+  <article><h2>How much data is moving?</h2><p>“Now” is the average over the last 10 seconds. Totals count since the interface started or reset.</p><div id="interfaces"></div></article>
+</section>
+
+<section class="page" data-view="resources" hidden>
+  <div id="resource-cards" class="metrics"></div>
+  <article><h2>Which filesystems are running low?</h2><p>Free space and file slots (inodes) on each real filesystem. Snap images and read-only media are hidden.</p><div id="disks"></div></article>
+  <div class="columns">
+    <article><h2>Resource usage over time</h2><p>CPU, RAM used, and root disk used · up to one hour since LinuxLens started</p><div class="chart-legend"><span><i class="cpu-key"></i>CPU</span><span><i class="ram-key"></i>RAM used</span><span><i class="disk-key"></i>Root disk used</span></div><div id="chart-wrap"><div class="chart-labels"><span>100%</span><span>50%</span><span>0%</span></div><svg id="chart" viewBox="0 0 600 150" role="img" aria-label="CPU, memory and disk usage history"></svg></div><p id="chart-note" class="footnote"></p></article>
+    <article><h2>What these numbers mean</h2><div class="explanation"><b>CPU</b><p>How busy the processor is. A single spike does not confirm a problem.</p><b>RAM available</b><p>Memory available for new work. Linux also uses spare memory for caching, which is normal.</p><b>Storage available</b><p>Space that ordinary programs can still write.</p><b>Inodes</b><p>Each file uses one. A disk with millions of tiny files can run out of inodes before space.</p><b>Swap</b><p>Disk space used as extra memory. Swap usage alone does not confirm a slowdown.</p></div></article>
+  </div>
+</section>
+
+<section class="page" data-view="services" hidden>
+  <div class="columns">
+    <article><h2>Which services have failed?</h2><p>Services that systemd currently marks as failed.</p><div id="services-source"></div><div id="services"></div></article>
+    <article><h2>Which programs use the most memory?</h2><p>Programs grouped by name, so many worker processes count together.</p><div id="processes"></div><h3 class="subheading">Largest single processes</h3><div id="process-list"></div></article>
+  </div>
+</section>
+
+<footer><span id="version">LinuxLens</span><span>Live readings every 10 seconds · logs every minute · pauses while this tab is hidden · no automatic server changes</span></footer>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

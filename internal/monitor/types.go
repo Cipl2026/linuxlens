@@ -1,0 +1,207 @@
+package monitor
+
+import "time"
+
+// Source status values reported for each data source.
+const (
+	StatusOK          = "ok"
+	StatusPartial     = "partial"
+	StatusUnavailable = "unavailable"
+	StatusDisabled    = "disabled"
+)
+
+// Source describes where one section of the dashboard got its data and,
+// when the data is missing or incomplete, why and what to check.
+type Source struct {
+	Status      string    `json:"status"`
+	Source      string    `json:"source,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	Hint        string    `json:"hint,omitempty"`
+	CollectedAt time.Time `json:"collectedAt"`
+}
+
+type Memory struct {
+	Total     uint64 `json:"total"`
+	Available uint64 `json:"available"`
+	SwapTotal uint64 `json:"swapTotal"`
+	SwapFree  uint64 `json:"swapFree"`
+}
+
+type Disk struct {
+	Mount       string `json:"mount"`
+	Device      string `json:"device"`
+	FSType      string `json:"fsType"`
+	Total       uint64 `json:"total"`
+	Free        uint64 `json:"free"`
+	InodesTotal uint64 `json:"inodesTotal"`
+	InodesFree  uint64 `json:"inodesFree"`
+}
+
+type Process struct {
+	PID  string `json:"pid"`
+	Name string `json:"name"`
+	User string `json:"user"`
+	RSS  uint64 `json:"rss"`
+}
+
+// ProcessGroup sums processes that share a name (for example many php-fpm workers).
+type ProcessGroup struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+	RSS   uint64 `json:"rss"`
+}
+
+type Account struct {
+	Name  string `json:"name"`
+	UID   string `json:"uid"`
+	Shell string `json:"shell"`
+}
+
+type Session struct {
+	User               string           `json:"user"`
+	Terminal           string           `json:"terminal"`
+	LoginTime          string           `json:"loginTime"`
+	Idle               string           `json:"idle"`
+	PID                string           `json:"pid"`
+	Source             string           `json:"source"`
+	ProcessesAvailable bool             `json:"processesAvailable"`
+	Processes          []SessionProcess `json:"processes"`
+}
+
+type SessionProcess struct {
+	PID     string `json:"pid"`
+	User    string `json:"user"`
+	State   string `json:"state"`
+	Elapsed string `json:"elapsed"`
+	Command string `json:"command"`
+}
+
+// Peer groups current ESTABLISHED TCP connections by remote address.
+type Peer struct {
+	IP          string   `json:"ip"`
+	Connections int      `json:"connections"`
+	Direction   string   `json:"direction"` // inbound, outbound or mixed
+	LocalPorts  []int    `json:"localPorts"`
+	RemotePorts []int    `json:"remotePorts"`
+	Services    []string `json:"services"`
+}
+
+// ListenPort is a TCP port the server accepts connections on.
+type ListenPort struct {
+	Port     int    `json:"port"`
+	Address  string `json:"address"`
+	Exposure string `json:"exposure"` // all, local, specific
+	Service  string `json:"service"`
+}
+
+type Network struct {
+	Name     string  `json:"name"`
+	Received uint64  `json:"received"`
+	Sent     uint64  `json:"sent"`
+	RxRate   float64 `json:"rxRate"` // bytes per second, -1 when unknown
+	TxRate   float64 `json:"txRate"`
+}
+
+type ServiceFailure struct {
+	Name     string `json:"name"`
+	Detail   string `json:"detail"`
+	Severity string `json:"severity"`
+}
+
+type Probes struct {
+	DNS       string    `json:"dns"`      // reachable, unreachable, disabled
+	Internet  string    `json:"internet"` // reachable, unreachable, disabled
+	DNSTarget string    `json:"dnsTarget"`
+	TCPTarget string    `json:"tcpTarget"`
+	CheckedAt time.Time `json:"checkedAt"`
+}
+
+type SSHEvent struct {
+	Time           string `json:"time"`
+	User           string `json:"user"`
+	IP             string `json:"ip"`
+	SourcePort     string `json:"sourcePort"`
+	Result         string `json:"result"` // successful, failed, probe
+	Method         string `json:"method"`
+	Detail         string `json:"detail,omitempty"`
+	KeyType        string `json:"keyType"`
+	KeyFingerprint string `json:"keyFingerprint"`
+}
+
+type SSHIP struct {
+	IP         string `json:"ip"`
+	Successful int    `json:"successful"`
+	Failed     int    `json:"failed"`
+	Probes     int    `json:"probes"`
+}
+
+type SSHActivity struct {
+	Available   bool       `json:"available"`
+	WindowHours int        `json:"windowHours"`
+	Successful  int        `json:"successful"`
+	Failed      int        `json:"failed"`
+	Probes      int        `json:"probes"`
+	Truncated   bool       `json:"truncated"`
+	Source      string     `json:"source"`
+	ByIP        []SSHIP    `json:"byIP"`
+	Recent      []SSHEvent `json:"recent"`
+}
+
+type WebIP struct {
+	IP        string `json:"ip"`
+	Requests  int    `json:"requests"`
+	Errors4xx int    `json:"errors4xx"`
+	Errors5xx int    `json:"errors5xx"`
+	Automated bool   `json:"automated"`
+	Browser   string `json:"browser"`
+	Device    string `json:"device"`
+}
+
+type PathCount struct {
+	Path     string `json:"path"`
+	Requests int    `json:"requests"`
+}
+
+type WebActivity struct {
+	Available     bool        `json:"available"`
+	WindowHours   int         `json:"windowHours"`
+	TotalRequests int         `json:"totalRequests"`
+	Errors4xx     int         `json:"errors4xx"`
+	Errors5xx     int         `json:"errors5xx"`
+	Automated     int         `json:"automated"`
+	Truncated     bool        `json:"truncated"`
+	ByIP          []WebIP     `json:"byIP"`
+	TopPaths      []PathCount `json:"topPaths"`
+	Sources       []string    `json:"sources"`
+}
+
+type Snapshot struct {
+	Time            time.Time         `json:"time"`
+	Version         string            `json:"version"`
+	TimeZone        string            `json:"timeZone"`
+	Host            string            `json:"host"`
+	OS              string            `json:"os"`
+	Kernel          string            `json:"kernel"`
+	Uptime          float64           `json:"uptime"`
+	CPUs            int               `json:"cpus"`
+	CPU             float64           `json:"cpu"`
+	Load            string            `json:"load"`
+	Memory          Memory            `json:"memory"`
+	Disks           []Disk            `json:"disks"`
+	Processes       []Process         `json:"processes"`
+	ProcessGroups   []ProcessGroup    `json:"processGroups"`
+	Accounts        []Account         `json:"accounts"`
+	Sessions        []Session         `json:"sessions"`
+	Peers           []Peer            `json:"peers"`
+	PeersTotal      int               `json:"peersTotal"`
+	Listening       []ListenPort      `json:"listening"`
+	Network         []Network         `json:"network"`
+	ServiceFailures []ServiceFailure  `json:"serviceFailures"`
+	SSH             SSHActivity       `json:"ssh"`
+	Web             WebActivity       `json:"web"`
+	Probes          Probes            `json:"probes"`
+	DNS             string            `json:"dns"`
+	Internet        string            `json:"internet"`
+	Sources         map[string]Source `json:"sources"`
+	Notices         []string          `json:"notices"`
+}

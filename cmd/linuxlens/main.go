@@ -1,169 +1,130 @@
+// Command linuxlens serves a read-only dashboard for the Linux server it runs on.
 package main
 
 import (
 	"context"
 	"embed"
-	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
-	"linuxlens/internal/monitor"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"sort"
+	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
+
+	"linuxlens/deploy"
+	"linuxlens/internal/monitor"
+	"linuxlens/internal/server"
 )
 
 //go:embed assets/*
 var assets embed.FS
 
-type dashboardVisit struct {
-	IP        string    `json:"ip"`
-	PageLoads int       `json:"pageLoads"`
-	Browser   string    `json:"browser"`
-	Device    string    `json:"device"`
-	LastSeen  time.Time `json:"lastSeen"`
+// version is set at build time with -ldflags "-X main.version=v1.2.3".
+var version = "dev"
+
+func env(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	b, err := strconv.ParseBool(strings.TrimSpace(v))
+	if err != nil {
+		log.Printf("ignoring %s=%q: not true/false", key, v)
+		return fallback
+	}
+	return b
 }
 
 func main() {
-	address := flag.String("listen", "127.0.0.1:9070", "HTTP listen address")
+	listen := flag.String("listen", env("LINUXLENS_LISTEN", "127.0.0.1:9070"), "address:port to listen on (env LINUXLENS_LISTEN)")
+	allow := flag.String("allow", env("LINUXLENS_ALLOW", ""), "comma-separated client IPs/CIDRs allowed; empty allows any (env LINUXLENS_ALLOW)")
+	allowedHosts := flag.String("allowed-hosts", env("LINUXLENS_ALLOWED_HOSTS", ""), "extra Host names accepted, comma-separated (env LINUXLENS_ALLOWED_HOSTS)")
+	webLogs := flag.String("web-logs", env("LINUXLENS_WEB_LOGS", ""), "comma-separated access log globs (env LINUXLENS_WEB_LOGS)")
+	probes := flag.Bool("probes", envBool("LINUXLENS_PROBES", true), "run DNS and internet checks once a minute (env LINUXLENS_PROBES)")
+	dnsProbe := flag.String("dns-probe", env("LINUXLENS_DNS_PROBE", "example.com"), "host name resolved by the DNS check (env LINUXLENS_DNS_PROBE)")
+	tcpProbe := flag.String("tcp-probe", env("LINUXLENS_TCP_PROBE", "1.1.1.1:443"), "host:port dialled by the internet check (env LINUXLENS_TCP_PROBE)")
+	showVersion := flag.Bool("version", false, "print the version and exit")
+	printUnit := flag.Bool("print-unit", false, "print the systemd unit file and exit")
+	check := flag.Bool("check", false, "validate the settings and exit")
 	flag.Parse()
-	_, _, err := net.SplitHostPort(*address)
+
+	if *showVersion {
+		fmt.Println("linuxlens", version)
+		return
+	}
+	if *printUnit {
+		fmt.Print(deploy.Unit)
+		return
+	}
+	if _, _, err := net.SplitHostPort(*listen); err != nil {
+		log.Fatalf("invalid -listen %q: %v", *listen, err)
+	}
+	allowNets, err := server.ParseCIDRs(*allow)
 	if err != nil {
 		log.Fatal(err)
 	}
+	if _, _, err := net.SplitHostPort(*tcpProbe); err != nil {
+		log.Fatalf("invalid -tcp-probe %q: %v", *tcpProbe, err)
+	}
+
+	if *check {
+		fmt.Println("settings OK")
+		return
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	var mu sync.RWMutex
-	var collectMu sync.Mutex
-	var visitsMu sync.RWMutex
-	visits := map[string]dashboardVisit{}
-	var latest monitor.Snapshot
-	history := []monitor.Snapshot{}
-	collector := &monitor.Collector{}
-	collect := func(force bool) {
-		collectMu.Lock()
-		defer collectMu.Unlock()
-		c, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		s := collector.Collect(c, force)
-		mu.Lock()
-		latest = s
-		history = append(history, s)
-		if len(history) > 360 {
-			history = history[len(history)-360:]
-		}
-		mu.Unlock()
+
+	collector := monitor.NewCollector(monitor.Config{
+		Version:      version,
+		WebLogGlobs:  server.SplitList(*webLogs),
+		Probes:       *probes,
+		DNSProbeHost: *dnsProbe,
+		TCPProbeAddr: *tcpProbe,
+	})
+	sub, err := fs.Sub(assets, "assets")
+	if err != nil {
+		log.Fatal(err)
 	}
-	collect(true)
-	go func() {
-		t := time.NewTicker(10 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				collect(false)
-			}
-		}
-	}()
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/snapshot", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("refresh") == "1" {
-			collect(true)
-		}
-		mu.RLock()
-		defer mu.RUnlock()
-		json.NewEncoder(w).Encode(latest)
-	})
-	mux.HandleFunc("/api/history", func(w http.ResponseWriter, r *http.Request) {
-		mu.RLock()
-		defer mu.RUnlock()
-		type point struct {
-			Time   time.Time      `json:"time"`
-			CPU    float64        `json:"cpu"`
-			Memory monitor.Memory `json:"memory"`
-			DiskUsed float64      `json:"diskUsed"`
-		}
-		p := []point{}
-		for _, s := range history {
-			used := -1.0
-			for _, disk := range s.Disks { if disk.Mount == "/" && disk.Total > 0 { used = 100 * float64(disk.Total-disk.Free) / float64(disk.Total); break } }
-			p = append(p, point{s.Time, s.CPU, s.Memory, used})
-		}
-		json.NewEncoder(w).Encode(p)
-	})
-	mux.HandleFunc("/api/visitors", func(w http.ResponseWriter, r *http.Request) {
-		visitsMu.RLock()
-		defer visitsMu.RUnlock()
-		list := make([]dashboardVisit, 0, len(visits))
-		for _, visit := range visits {
-			list = append(list, visit)
-		}
-		sort.Slice(list, func(i, j int) bool { return list[i].LastSeen.After(list[j].LastSeen) })
-		json.NewEncoder(w).Encode(list)
-	})
-	sub, _ := fs.Sub(assets, "assets")
-	mux.Handle("/", http.FileServer(http.FS(sub)))
-	server := &http.Server{Addr: *address, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
-		w.Header().Set("Cache-Control", "no-store")
-		if r.Method != "GET" {
-			http.Error(w, "Method not allowed", 405)
-			return
-		}
-		if strings.HasPrefix(r.URL.Path, "/api/") {
-			w.Header().Set("Content-Type", "application/json")
-		}
-		if r.URL.Path == "/" {
-			ip, _, splitErr := net.SplitHostPort(r.RemoteAddr)
-			if splitErr != nil {
-				ip = r.RemoteAddr
-			}
-			browser, device := monitor.ClientDetails(r.UserAgent())
-			visitKey := ip + "\x00" + browser + "\x00" + device
-			visitsMu.Lock()
-			visit := visits[visitKey]
-			visit.IP = ip
-			visit.PageLoads++
-			visit.Browser = browser
-			visit.Device = device
-			visit.LastSeen = time.Now()
-			visits[visitKey] = visit
-			if len(visits) > 50 {
-				oldestKey := ""
-				var oldest time.Time
-				for key, oldVisit := range visits {
-					if key != visitKey && (oldestKey == "" || oldVisit.LastSeen.Before(oldest)) {
-						oldestKey, oldest = key, oldVisit.LastSeen
-					}
-				}
-				if oldestKey != "" {
-					delete(visits, oldestKey)
-				}
-			}
-			visitsMu.Unlock()
-		}
-		mux.ServeHTTP(w, r)
-	})}
+	srv := server.New(collector, sub, server.Options{Version: version, Allow: allowNets, AllowedHosts: server.SplitList(*allowedHosts)})
+	go srv.Run(ctx)
+
+	httpServer := &http.Server{
+		Addr:              *listen,
+		Handler:           srv.Handler(ctx),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      20 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    32 << 10,
+	}
 	go func() {
 		<-ctx.Done()
 		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		server.Shutdown(c)
+		_ = httpServer.Shutdown(c)
 	}()
-	fmt.Printf("LinuxLens listening on http://%s\n", *address)
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+
+	access := "any client"
+	if len(allowNets) > 0 {
+		access = "clients in " + *allow + " (and loopback)"
+	}
+	log.Printf("LinuxLens %s listening on http://%s for %s", version, *listen, access)
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
 }

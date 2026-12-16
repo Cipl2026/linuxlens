@@ -1,23 +1,44 @@
+# LinuxLens systemd unit. The installer writes this file; edit settings in
+# /etc/linuxlens/linuxlens.env (kept across upgrades) instead of here.
 [Unit]
-Description=LinuxLens server monitoring
-After=network.target
+Description=LinuxLens read-only server dashboard
+Documentation=https://github.com/Cipl2026/linuxlens
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
+EnvironmentFile=-/etc/linuxlens/linuxlens.env
+ExecStart=/usr/local/bin/linuxlens
 DynamicUser=yes
-ExecStart=/usr/local/bin/linuxlens -listen 0.0.0.0:9070
+# systemd-journal: SSH history from the journal. adm: /var/log/auth.log and
+# Nginx/Apache logs on Debian/Ubuntu. The installer drops groups that do not exist.
 SupplementaryGroups=systemd-journal adm
 Restart=on-failure
 RestartSec=5
+
+# Hardening. LinuxLens only reads; it needs no capabilities.
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=read-only
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
 RestrictSUIDSGID=yes
-CapabilityBoundingSet=
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 UMask=0077
 

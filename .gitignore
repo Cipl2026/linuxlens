@@ -19,6 +19,7 @@ go.work.sum
 
 # Logs and coverage reports
 *.log
+!internal/monitor/testdata/*.log
 /coverage/
 /coverage.out
 

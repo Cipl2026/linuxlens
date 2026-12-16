@@ -1,12 +1,10 @@
+// Package monitor collects read-only readings about the Linux server it runs on.
 package monitor
 
 import (
-	"bufio"
 	"context"
-	"net"
 	"os"
 	"os/exec"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -15,99 +13,84 @@ import (
 	"time"
 )
 
-type Memory struct {
-	Total     uint64 `json:"total"`
-	Available uint64 `json:"available"`
-	SwapTotal uint64 `json:"swapTotal"`
-	SwapFree  uint64 `json:"swapFree"`
+// DefaultWebLogGlobs are the access-log locations checked when none are configured.
+var DefaultWebLogGlobs = []string{
+	"/var/log/nginx/access.log*",
+	"/var/log/nginx/*access*.log*",
+	"/var/log/apache2/access.log*",
+	"/var/log/apache2/*access*.log*",
+	"/var/log/httpd/access_log*",
+	"/var/log/httpd/*access*log*",
 }
-type Disk struct {
-	Mount string `json:"mount"`
-	Total uint64 `json:"total"`
-	Free  uint64 `json:"free"`
+
+// Config controls optional collectors.
+type Config struct {
+	Version          string
+	WebLogGlobs      []string
+	Probes           bool
+	DNSProbeHost     string
+	TCPProbeAddr     string
+	ProbeInterval    time.Duration
+	ActivityInterval time.Duration
 }
-type Process struct {
-	PID  string `json:"pid"`
-	Name string `json:"name"`
-	RSS  uint64 `json:"rss"`
+
+func (c Config) withDefaults() Config {
+	if len(c.WebLogGlobs) == 0 {
+		c.WebLogGlobs = DefaultWebLogGlobs
+	}
+	if c.DNSProbeHost == "" {
+		c.DNSProbeHost = "example.com"
+	}
+	if c.TCPProbeAddr == "" {
+		c.TCPProbeAddr = "1.1.1.1:443"
+	}
+	if c.ProbeInterval <= 0 {
+		c.ProbeInterval = time.Minute
+	}
+	if c.ActivityInterval <= 0 {
+		c.ActivityInterval = time.Minute
+	}
+	return c
 }
-type Account struct {
-	Name  string `json:"name"`
-	UID   string `json:"uid"`
-	Shell string `json:"shell"`
-}
-type Session struct {
-	User               string           `json:"user"`
-	Terminal           string           `json:"terminal"`
-	LoginTime          string           `json:"loginTime"`
-	Idle               string           `json:"idle"`
-	PID                string           `json:"pid"`
-	Source             string           `json:"source"`
-	Raw                string           `json:"raw"`
-	ProcessesAvailable bool             `json:"processesAvailable"`
-	Processes          []SessionProcess `json:"processes"`
-}
-type SessionProcess struct {
-	PID     string `json:"pid"`
-	User    string `json:"user"`
-	State   string `json:"state"`
-	Elapsed string `json:"elapsed"`
-	Command string `json:"command"`
-}
-type Peer struct {
-	IP          string   `json:"ip"`
-	Connections int      `json:"connections"`
-	LocalPorts  []int    `json:"localPorts"`
-	RemotePorts []int    `json:"remotePorts"`
-	Services    []string `json:"services"`
-}
-type Network struct {
-	Name     string `json:"name"`
-	Received uint64 `json:"received"`
-	Sent     uint64 `json:"sent"`
-}
-type ServiceFailure struct {
-	Name     string `json:"name"`
-	Detail   string `json:"detail"`
-	Severity string `json:"severity"`
-}
-type Snapshot struct {
-	Time            time.Time        `json:"time"`
-	Host            string           `json:"host"`
-	OS              string           `json:"os"`
-	Kernel          string           `json:"kernel"`
-	Uptime          float64          `json:"uptime"`
-	CPUs            int              `json:"cpus"`
-	CPU             float64          `json:"cpu"`
-	Load            string           `json:"load"`
-	Memory          Memory           `json:"memory"`
-	Disks           []Disk           `json:"disks"`
-	Processes       []Process        `json:"processes"`
-	Accounts        []Account        `json:"accounts"`
-	Sessions        []Session        `json:"sessions"`
-	Peers           []Peer           `json:"peers"`
-	Network         []Network        `json:"network"`
-	FailedServices  []string         `json:"failedServices"`
-	ServiceFailures []ServiceFailure `json:"serviceFailures"`
-	SSH             SSHActivity      `json:"ssh"`
-	Web             WebActivity      `json:"web"`
-	DNS             string           `json:"dns"`
-	Internet        string           `json:"internet"`
-	Notices         []string         `json:"notices"`
-}
+
+// Collector keeps the state needed between samples (CPU counters, interface
+// counters, log offsets) and produces Snapshots.
 type Collector struct {
-	mu          sync.Mutex
-	total, idle uint64
-	activityAt  time.Time
-	activity    ActivityData
+	mu  sync.Mutex
+	cfg Config
+
+	cpuTotal, cpuIdle uint64
+
+	netPrev     map[string][2]uint64
+	netPrevTime time.Time
+
+	probes   Probes
+	probesAt time.Time
+
+	ssh       SSHActivity
+	sshSource Source
+	sshAt     time.Time
+
+	web   *webTracker
+	webAt time.Time
+}
+
+// NewCollector returns a Collector using cfg (zero values get defaults).
+func NewCollector(cfg Config) *Collector {
+	cfg = cfg.withDefaults()
+	return &Collector{cfg: cfg, web: newWebTracker(cfg.WebLogGlobs)}
 }
 
 func read(path string) string { b, _ := os.ReadFile(path); return strings.TrimSpace(string(b)) }
 func number(s string) uint64  { n, _ := strconv.ParseUint(s, 10, 64); return n }
+
+// command runs a program with the C locale so output formats are predictable.
 func command(ctx context.Context, name string, args ...string) ([]string, error) {
-	b, e := exec.CommandContext(ctx, name, args...).Output()
-	if e != nil {
-		return nil, e
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C", "SYSTEMD_COLORS=0", "SYSTEMD_PAGER=")
+	b, err := cmd.Output()
+	if err != nil {
+		return nil, err
 	}
 	s := strings.TrimSpace(string(b))
 	if s == "" {
@@ -116,52 +99,26 @@ func command(ctx context.Context, name string, args ...string) ([]string, error)
 	return strings.Split(s, "\n"), nil
 }
 
-var sessionSource = regexp.MustCompile(`\(([^)]+)\)\s*$`)
-var safeTerminal = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
-
-func collectSessions(ctx context.Context, lines []string) []Session {
-	sessions := make([]Session, 0, len(lines))
-	for _, line := range lines {
-		fields := strings.Fields(line)
-		if len(fields) < 6 {
-			continue
-		}
-		session := Session{
-			User:      fields[0],
-			Terminal:  fields[1],
-			LoginTime: fields[2] + " " + fields[3],
-			Idle:      fields[4],
-			PID:       fields[5],
-			Raw:       strings.TrimSpace(line),
-			Processes: []SessionProcess{},
-		}
-		if match := sessionSource.FindStringSubmatch(line); len(match) == 2 {
-			session.Source = match[1]
-		}
-		if safeTerminal.MatchString(session.Terminal) {
-			rows, err := command(ctx, "ps", "-t", session.Terminal, "-o", "pid=,user=,stat=,etime=,comm=")
-			if err == nil {
-				session.ProcessesAvailable = true
-				for _, row := range rows {
-					parts := strings.Fields(row)
-					if len(parts) < 5 {
-						continue
-					}
-					session.Processes = append(session.Processes, SessionProcess{
-						PID: parts[0], User: parts[1], State: parts[2], Elapsed: parts[3], Command: strings.Join(parts[4:], " "),
-					})
-				}
-			}
-		}
-		sessions = append(sessions, session)
-	}
-	return sessions
+func ok(source string, at time.Time) Source {
+	return Source{Status: StatusOK, Source: source, CollectedAt: at}
+}
+func unavailable(source, reason, hint string, at time.Time) Source {
+	return Source{Status: StatusUnavailable, Source: source, Reason: reason, Hint: hint, CollectedAt: at}
 }
 
-func (c *Collector) Collect(ctx context.Context, forceActivity bool) Snapshot {
+// Collect takes one sample. force re-reads logs and re-runs probes immediately.
+func (c *Collector) Collect(ctx context.Context, force bool) Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	s := Snapshot{Time: time.Now(), CPUs: runtime.NumCPU(), CPU: -1, Disks: []Disk{}, Processes: []Process{}, Accounts: []Account{}, Sessions: []Session{}, Peers: []Peer{}, Network: []Network{}, FailedServices: []string{}, ServiceFailures: []ServiceFailure{}, Notices: []string{}}
+	now := time.Now()
+	zone, offset := now.Zone()
+	s := Snapshot{
+		Time: now, Version: c.cfg.Version, TimeZone: formatZone(zone, offset), CPUs: runtime.NumCPU(), CPU: -1,
+		Disks: []Disk{}, Processes: []Process{}, ProcessGroups: []ProcessGroup{}, Accounts: []Account{},
+		Sessions: []Session{}, Peers: []Peer{}, Listening: []ListenPort{}, Network: []Network{},
+		ServiceFailures: []ServiceFailure{}, Sources: map[string]Source{}, Notices: []string{},
+		SSH: SSHActivity{ByIP: []SSHIP{}, Recent: []SSHEvent{}}, Web: WebActivity{ByIP: []WebIP{}, TopPaths: []PathCount{}, Sources: []string{}},
+	}
 	s.Host, _ = os.Hostname()
 	s.Kernel = read("/proc/sys/kernel/osrelease")
 	for _, line := range strings.Split(read("/etc/os-release"), "\n") {
@@ -171,264 +128,218 @@ func (c *Collector) Collect(ctx context.Context, forceActivity bool) Snapshot {
 	}
 	if runtime.GOOS != "linux" {
 		s.OS = runtime.GOOS
-		s.Notices = append(s.Notices, "Linux collectors unavailable on this operating system.")
+		s.Notices = append(s.Notices, "Linux collectors are unavailable on this operating system.")
 		return s
 	}
-	f := strings.Fields(read("/proc/uptime"))
-	if len(f) > 0 {
+
+	c.collectSystem(&s)
+	users := readAccounts(&s)
+	procs := scanProcesses(users)
+	summarizeProcesses(&s, procs)
+	s.Sources["system"] = ok("/proc", now)
+
+	collectDisks(&s)
+	if len(s.Disks) == 0 {
+		s.Sources["disks"] = unavailable("/proc/mounts", "No filesystem statistics could be read.", "Check that /proc is mounted and readable.", now)
+	} else {
+		s.Sources["disks"] = ok("/proc/mounts + statfs", now)
+	}
+
+	s.Sessions, s.Sources["sessions"] = collectSessions(ctx, procs, s.Uptime, now)
+	s.ServiceFailures, s.Sources["services"] = collectServices(ctx, now)
+
+	c.collectNetwork(ctx, &s, force, now)
+
+	if force || c.sshAt.IsZero() || now.Sub(c.sshAt) >= c.cfg.ActivityInterval {
+		c.ssh, c.sshSource = collectSSH(ctx, now)
+		c.sshAt = now
+	}
+	s.SSH, s.Sources["ssh"] = c.ssh, c.sshSource
+
+	if force || c.webAt.IsZero() || now.Sub(c.webAt) >= c.cfg.ActivityInterval {
+		c.web.update(now)
+		c.webAt = now
+	}
+	s.Web, s.Sources["web"] = c.web.summary(now)
+
+	for key, src := range s.Sources {
+		if src.Status == StatusUnavailable || src.Status == StatusPartial {
+			s.Notices = append(s.Notices, sourceLabel(key)+": "+src.Reason)
+		}
+	}
+	sort.Strings(s.Notices)
+	return s
+}
+
+func formatZone(name string, offset int) string {
+	sign := "+"
+	if offset < 0 {
+		sign, offset = "-", -offset
+	}
+	return name + " (UTC" + sign + pad2(offset/3600) + ":" + pad2(offset%3600/60) + ")"
+}
+
+func pad2(n int) string {
+	if n < 10 {
+		return "0" + strconv.Itoa(n)
+	}
+	return strconv.Itoa(n)
+}
+
+func sourceLabel(key string) string {
+	switch key {
+	case "ssh":
+		return "SSH history"
+	case "web":
+		return "Website requests"
+	case "sessions":
+		return "Login sessions"
+	case "services":
+		return "Failed services"
+	case "connections":
+		return "TCP connections"
+	case "probes":
+		return "Internet checks"
+	case "disks":
+		return "Storage"
+	}
+	return key
+}
+
+func (c *Collector) collectSystem(s *Snapshot) {
+	if f := strings.Fields(read("/proc/uptime")); len(f) > 0 {
 		s.Uptime, _ = strconv.ParseFloat(f[0], 64)
 	}
 	s.Load = read("/proc/loadavg")
-	stat := strings.Split(read("/proc/stat"), "\n")
-	if len(stat) > 0 {
-		v := strings.Fields(stat[0])
+	if lines := strings.SplitN(read("/proc/stat"), "\n", 2); len(lines) > 0 {
+		v := strings.Fields(lines[0])
 		var total, idle uint64
-		for i := 1; i < len(v) && i <= 8; i++ {
+		for i := 1; i < len(v) && i <= 8; i++ { // user..steal; guest is already counted in user
 			total += number(v[i])
 		}
 		if len(v) > 5 {
 			idle = number(v[4]) + number(v[5])
 		}
-		if c.total > 0 && total > c.total {
-			s.CPU = 100 * (1 - float64(idle-c.idle)/float64(total-c.total))
+		if c.cpuTotal > 0 && total > c.cpuTotal && idle >= c.cpuIdle {
+			s.CPU = 100 * (1 - float64(idle-c.cpuIdle)/float64(total-c.cpuTotal))
 		}
-		c.total = total
-		c.idle = idle
+		c.cpuTotal, c.cpuIdle = total, idle
 	}
+	s.Memory = parseMeminfo(read("/proc/meminfo"))
+}
+
+func parseMeminfo(text string) Memory {
 	mem := map[string]uint64{}
-	for _, line := range strings.Split(read("/proc/meminfo"), "\n") {
+	for _, line := range strings.Split(text, "\n") {
 		v := strings.Fields(line)
 		if len(v) > 1 {
 			mem[strings.TrimSuffix(v[0], ":")] = number(v[1]) * 1024
 		}
 	}
-	s.Memory = Memory{mem["MemTotal"], mem["MemAvailable"], mem["SwapTotal"], mem["SwapFree"]}
-	mounts := map[string]bool{}
-	for _, line := range strings.Split(read("/proc/mounts"), "\n") {
-		v := strings.Fields(line)
-		if len(v) < 3 {
-			continue
-		}
-		if !strings.HasPrefix(v[0], "/dev/") && v[1] != "/" {
-			continue
-		}
-		mount := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\134`, `\`).Replace(v[1])
-		if mounts[mount] {
-			continue
-		}
-		mounts[mount] = true
-		if d, ok := diskUsage(mount); ok {
-			s.Disks = append(s.Disks, d)
-		}
+	available, has := mem["MemAvailable"]
+	if !has { // kernels before 3.14
+		available = mem["MemFree"] + mem["Buffers"] + mem["Cached"]
 	}
+	return Memory{mem["MemTotal"], available, mem["SwapTotal"], mem["SwapFree"]}
+}
+
+// readAccounts fills login-capable accounts and returns a uid -> name map.
+func readAccounts(s *Snapshot) map[string]string {
+	users := map[string]string{}
 	for _, line := range strings.Split(read("/etc/passwd"), "\n") {
 		v := strings.Split(line, ":")
-		if len(v) == 7 && !strings.HasSuffix(v[6], "nologin") && !strings.HasSuffix(v[6], "false") && v[6] != "" {
+		if len(v) != 7 {
+			continue
+		}
+		users[v[2]] = v[0]
+		if v[6] != "" && !strings.HasSuffix(v[6], "nologin") && !strings.HasSuffix(v[6], "false") && !strings.HasSuffix(v[6], "sync") {
 			s.Accounts = append(s.Accounts, Account{v[0], v[2], v[6]})
 		}
 	}
-	sessionLines, err := command(ctx, "who", "-u")
+	return users
+}
+
+var pseudoFS = map[string]bool{"squashfs": true, "iso9660": true, "udf": true, "overlay": true, "tmpfs": true, "devtmpfs": true, "fuse.snapfuse": true}
+
+func unescapeMount(s string) string {
+	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(s)
+}
+
+// diskCandidates picks real filesystems from /proc/mounts text: block devices
+// and ZFS, without snap loop images, read-only media or duplicate mounts of
+// the same device (btrfs subvolumes, bind mounts).
+func diskCandidates(mounts string) [][3]string {
+	out := [][3]string{}
+	seenMount := map[string]bool{}
+	seenDevice := map[string]bool{}
+	for _, line := range strings.Split(mounts, "\n") {
+		v := strings.Fields(line)
+		if len(v) < 4 {
+			continue
+		}
+		device, mount, fstype, opts := v[0], unescapeMount(v[1]), v[2], v[3]
+		isRoot := mount == "/"
+		if !isRoot {
+			if !strings.HasPrefix(device, "/dev/") && fstype != "zfs" {
+				continue
+			}
+			if strings.HasPrefix(device, "/dev/loop") || pseudoFS[fstype] {
+				continue
+			}
+			if opts == "ro" || strings.HasPrefix(opts, "ro,") {
+				continue
+			}
+		}
+		if seenMount[mount] || (!isRoot && seenDevice[device]) {
+			continue
+		}
+		seenMount[mount], seenDevice[device] = true, true
+		out = append(out, [3]string{device, mount, fstype})
+	}
+	return out
+}
+
+func collectDisks(s *Snapshot) {
+	for _, c := range diskCandidates(read("/proc/mounts")) {
+		if d, ok := diskUsage(c[1]); ok {
+			d.Device, d.FSType = c[0], c[2]
+			s.Disks = append(s.Disks, d)
+		}
+	}
+}
+
+func collectServices(ctx context.Context, now time.Time) ([]ServiceFailure, Source) {
+	lines, err := command(ctx, "systemctl", "--failed", "--no-legend", "--plain", "--no-pager")
 	if err != nil {
-		s.Notices = append(s.Notices, "Login sessions unavailable: who could not run.")
-	} else {
-		s.Sessions = collectSessions(ctx, sessionLines)
+		return []ServiceFailure{}, unavailable("systemctl", "systemctl could not list failed units.", "LinuxLens needs systemd and access to the system D-Bus socket.", now)
 	}
-	services, e := command(ctx, "systemctl", "--failed", "--no-legend", "--plain", "--no-pager")
-	if e != nil {
-		s.Notices = append(s.Notices, "Failed services unavailable: systemd access required.")
-	} else {
-		s.FailedServices = services
-		for _, service := range services {
-			s.ServiceFailures = append(s.ServiceFailures, classifyService(service))
-		}
-	}
-	entries, _ := os.ReadDir("/proc")
-	for _, entry := range entries {
-		if _, e := strconv.Atoi(entry.Name()); e != nil {
+	out := []ServiceFailure{}
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		status := read("/proc/" + entry.Name() + "/status")
-		p := Process{PID: entry.Name()}
-		for _, line := range strings.Split(status, "\n") {
-			v := strings.Fields(line)
-			if len(v) > 1 {
-				if v[0] == "Name:" {
-					p.Name = strings.Join(v[1:], " ")
-				}
-				if v[0] == "VmRSS:" {
-					p.RSS = number(v[1]) * 1024
-				}
-			}
-		}
-		if p.Name != "" {
-			s.Processes = append(s.Processes, p)
-		}
+		out = append(out, classifyService(line))
 	}
-	sort.Slice(s.Processes, func(i, j int) bool { return s.Processes[i].RSS > s.Processes[j].RSS })
-	if len(s.Processes) > 12 {
-		s.Processes = s.Processes[:12]
-	}
-	for _, line := range strings.Split(read("/proc/net/dev"), "\n") {
-		v := strings.SplitN(line, ":", 2)
-		if len(v) != 2 {
-			continue
-		}
-		f := strings.Fields(v[1])
-		if len(f) >= 9 {
-			s.Network = append(s.Network, Network{strings.TrimSpace(v[0]), number(f[0]), number(f[8])})
-		}
-	}
-	type peerStats struct {
-		connections int
-		localPorts  map[int]bool
-		remotePorts map[int]bool
-		services    map[string]bool
-	}
-	peers := map[string]*peerStats{}
-	for _, file := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
-		data, e := os.ReadFile(file)
-		if e != nil {
-			s.Notices = append(s.Notices, "Connection data unavailable: "+file)
-			continue
-		}
-		scanner := bufio.NewScanner(strings.NewReader(string(data)))
-		scanner.Scan()
-		for scanner.Scan() {
-			v := strings.Fields(scanner.Text())
-			if len(v) < 4 || v[3] != "01" {
-				continue
-			}
-			localParts := strings.Split(v[1], ":")
-			remoteParts := strings.Split(v[2], ":")
-			if len(localParts) != 2 || len(remoteParts) != 2 {
-				continue
-			}
-			ip := decodeIP(remoteParts[0])
-			if ip != "" {
-				localPort, _ := strconv.ParseUint(localParts[1], 16, 16)
-				remotePort, _ := strconv.ParseUint(remoteParts[1], 16, 16)
-				stats := peers[ip]
-				if stats == nil {
-					stats = &peerStats{localPorts: map[int]bool{}, remotePorts: map[int]bool{}, services: map[string]bool{}}
-					peers[ip] = stats
-				}
-				stats.connections++
-				stats.localPorts[int(localPort)] = true
-				stats.remotePorts[int(remotePort)] = true
-				if service := tcpService(int(localPort)); service != "" {
-					stats.services["Inbound: "+service] = true
-				} else if service := tcpService(int(remotePort)); service != "" {
-					stats.services["Outbound: "+service] = true
-				} else {
-					stats.services["Other TCP"] = true
-				}
-			}
-		}
-	}
-	for ip, stats := range peers {
-		s.Peers = append(s.Peers, Peer{IP: ip, Connections: stats.connections, LocalPorts: sortedPorts(stats.localPorts), RemotePorts: sortedPorts(stats.remotePorts), Services: sortedStrings(stats.services)})
-	}
-	sort.Slice(s.Peers, func(i, j int) bool { return s.Peers[i].Connections > s.Peers[j].Connections })
-	if len(s.Peers) > 30 {
-		s.Peers = s.Peers[:30]
-	}
-	s.DNS = "unreachable"
-	if _, e := net.DefaultResolver.LookupHost(ctx, "example.com"); e == nil {
-		s.DNS = "reachable"
-	}
-	s.Internet = "unreachable"
-	d := net.Dialer{Timeout: 2 * time.Second}
-	if conn, e := d.DialContext(ctx, "tcp", "1.1.1.1:443"); e == nil {
-		s.Internet = "reachable"
-		conn.Close()
-	}
-	if forceActivity || c.activityAt.IsZero() || time.Since(c.activityAt) >= time.Minute {
-		c.activity = collectActivity(ctx)
-		c.activityAt = time.Now()
-	}
-	s.SSH = c.activity.SSH
-	s.Web = c.activity.Web
-	s.Notices = append(s.Notices, c.activity.Notices...)
-	s.Notices = append(s.Notices, "IP counts are current established TCP connections, including inbound and outbound traffic; they are not website visits. Browser/device details are available only when web access logs include a User-Agent.", "Login-capable accounts are derived from /etc/passwd; directory-service accounts and SSH-only session classification are not included.")
-	return s
+	return out, ok("systemctl --failed", now)
 }
 
-func sortedPorts(ports map[int]bool) []int {
-	result := make([]int, 0, len(ports))
-	for port := range ports {
-		result = append(result, port)
-	}
-	sort.Ints(result)
-	return result
-}
-
-func sortedStrings(values map[string]bool) []string {
-	result := make([]string, 0, len(values))
-	for value := range values {
-		result = append(result, value)
-	}
-	sort.Strings(result)
-	return result
-}
-
-func tcpService(port int) string {
-	switch port {
-	case 22:
-		return "SSH"
-	case 53:
-		return "DNS"
-	case 80:
-		return "HTTP"
-	case 443:
-		return "HTTPS"
-	case 3306:
-		return "MySQL"
-	case 5432:
-		return "PostgreSQL"
-	case 6379:
-		return "Redis"
-	case 9070:
-		return "LinuxLens dashboard"
-	case 27017:
-		return "MongoDB"
-	default:
-		return ""
-	}
-}
+var criticalUnits = []string{"ssh.service", "sshd.service", "systemd-logind.service", "systemd-networkd.service", "systemd-resolved.service", "networking.service", "NetworkManager.service", "dbus.service", "cron.service", "crond.service"}
 
 func classifyService(line string) ServiceFailure {
-	fields := strings.Fields(line)
-	name := line
+	fields := strings.Fields(strings.TrimPrefix(strings.TrimSpace(line), "●"))
+	name := strings.TrimSpace(line)
 	if len(fields) > 0 {
 		name = fields[0]
 	}
 	severity := "warning"
 	lower := strings.ToLower(name)
-	if strings.Contains(lower, "fwupd") || strings.Contains(lower, "update-motd") {
+	if strings.Contains(lower, "fwupd") || strings.Contains(lower, "update-motd") || strings.Contains(lower, "apt-daily") || strings.Contains(lower, "snapd.seeded") {
 		severity = "info"
 	}
-	for _, critical := range []string{"ssh.service", "sshd.service", "systemd-logind.service", "systemd-networkd.service", "networking.service", "NetworkManager.service"} {
+	for _, critical := range criticalUnits {
 		if strings.EqualFold(name, critical) {
 			severity = "critical"
 		}
 	}
-	return ServiceFailure{Name: name, Detail: line, Severity: severity}
-}
-func decodeIP(h string) string {
-	if len(h) != 8 && len(h) != 32 {
-		return ""
-	}
-	b := make([]byte, len(h)/2)
-	for i := 0; i < len(b); i++ {
-		n, e := strconv.ParseUint(h[i*2:i*2+2], 16, 8)
-		if e != nil {
-			return ""
-		}
-		b[i] = byte(n)
-	}
-	for i := 0; i < len(b); i += 4 {
-		b[i], b[i+3] = b[i+3], b[i]
-		b[i+1], b[i+2] = b[i+2], b[i+1]
-	}
-	return net.IP(b).String()
+	return ServiceFailure{Name: name, Detail: strings.TrimSpace(line), Severity: severity}
 }

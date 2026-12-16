@@ -2,4 +2,4 @@
 
 package monitor
 
-func diskUsage(path string) (Disk, bool) { return Disk{}, false }
+func diskUsage(string) (Disk, bool) { return Disk{}, false }
