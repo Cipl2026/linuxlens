@@ -57,6 +57,8 @@ func main() {
 	probes := flag.Bool("probes", envBool("LINUXLENS_PROBES", true), "run DNS and internet checks once a minute (env LINUXLENS_PROBES)")
 	dnsProbe := flag.String("dns-probe", env("LINUXLENS_DNS_PROBE", "example.com"), "host name resolved by the DNS check (env LINUXLENS_DNS_PROBE)")
 	tcpProbe := flag.String("tcp-probe", env("LINUXLENS_TCP_PROBE", "1.1.1.1:443"), "host:port dialled by the internet check (env LINUXLENS_TCP_PROBE)")
+	cloudMetadata := flag.Bool("cloud-metadata", envBool("LINUXLENS_CLOUD_METADATA", true), "ask the detected cloud provider's link-local metadata service for the region (env LINUXLENS_CLOUD_METADATA)")
+	packageUpdates := flag.Bool("package-updates", envBool("LINUXLENS_PACKAGE_UPDATES", true), "count pending OS updates with read-only package-manager queries (env LINUXLENS_PACKAGE_UPDATES)")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	printUnit := flag.Bool("print-unit", false, "print the systemd unit file and exit")
 	check := flag.Bool("check", false, "validate the settings and exit")
@@ -90,12 +92,15 @@ func main() {
 	defer stop()
 
 	collector := monitor.NewCollector(monitor.Config{
-		Version:      version,
-		WebLogGlobs:  server.SplitList(*webLogs),
-		Probes:       *probes,
-		DNSProbeHost: *dnsProbe,
-		TCPProbeAddr: *tcpProbe,
+		Version:        version,
+		WebLogGlobs:    server.SplitList(*webLogs),
+		Probes:         *probes,
+		DNSProbeHost:   *dnsProbe,
+		TCPProbeAddr:   *tcpProbe,
+		CloudMetadata:  *cloudMetadata,
+		PackageUpdates: *packageUpdates,
 	})
+	collector.StartBackground(ctx)
 	sub, err := fs.Sub(assets, "assets")
 	if err != nil {
 		log.Fatal(err)

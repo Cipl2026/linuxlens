@@ -32,6 +32,13 @@ type Config struct {
 	TCPProbeAddr     string
 	ProbeInterval    time.Duration
 	ActivityInterval time.Duration
+	// CloudMetadata allows asking the detected cloud provider's link-local
+	// metadata service for the region. Nothing is sent when no provider is detected.
+	CloudMetadata bool
+	// PackageUpdates allows read-only package-manager simulations to count updates.
+	PackageUpdates bool
+	// SlowInterval is how often location and package checks repeat.
+	SlowInterval time.Duration
 }
 
 func (c Config) withDefaults() Config {
@@ -50,18 +57,29 @@ func (c Config) withDefaults() Config {
 	if c.ActivityInterval <= 0 {
 		c.ActivityInterval = time.Minute
 	}
+	if c.SlowInterval <= 0 {
+		c.SlowInterval = 6 * time.Hour
+	}
 	return c
 }
 
 // Collector keeps the state needed between samples (CPU counters, interface
 // counters, log offsets) and produces Snapshots.
 type Collector struct {
-	mu  sync.Mutex
-	cfg Config
+	mu   sync.Mutex
+	cfg  Config
+	root string // filesystem root for /proc and /sys reads; "/" in production
+
+	slowMu      sync.Mutex
+	location    Location
+	locationSrc Source
+	packages    Packages
+	packagesSrc Source
+	metadata    *metadataClient
 
 	cpuTotal, cpuIdle uint64
 
-	netPrev     map[string][2]uint64
+	netPrev     map[string]netCounters
 	netPrevTime time.Time
 
 	probes   Probes
@@ -78,7 +96,41 @@ type Collector struct {
 // NewCollector returns a Collector using cfg (zero values get defaults).
 func NewCollector(cfg Config) *Collector {
 	cfg = cfg.withDefaults()
-	return &Collector{cfg: cfg, web: newWebTracker(cfg.WebLogGlobs)}
+	return &Collector{
+		cfg: cfg, root: "/", web: newWebTracker(cfg.WebLogGlobs), metadata: newMetadataClient(),
+		locationSrc: Source{Status: StatusPending, Reason: "Checking where this server runs…"},
+		packagesSrc: Source{Status: StatusPending, Reason: "Checking for package updates…"},
+		packages:    Packages{Updates: -1, Security: -1},
+	}
+}
+
+// StartBackground runs the slow, infrequent checks (cloud location, package
+// updates) every SlowInterval until ctx ends. Collect uses their latest result.
+func (c *Collector) StartBackground(ctx context.Context) {
+	run := func() {
+		now := time.Now()
+		loc, locSrc := collectLocation(ctx, c.root, c.cfg.CloudMetadata, c.metadata, now)
+		c.slowMu.Lock()
+		c.location, c.locationSrc = loc, locSrc
+		c.slowMu.Unlock()
+		pkgs, pkgSrc := collectPackages(ctx, c.root, c.cfg.PackageUpdates, time.Now())
+		c.slowMu.Lock()
+		c.packages, c.packagesSrc = pkgs, pkgSrc
+		c.slowMu.Unlock()
+	}
+	go func() {
+		run()
+		t := time.NewTicker(c.cfg.SlowInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				run()
+			}
+		}
+	}()
 }
 
 func read(path string) string { b, _ := os.ReadFile(path); return strings.TrimSpace(string(b)) }
@@ -133,6 +185,12 @@ func (c *Collector) Collect(ctx context.Context, force bool) Snapshot {
 	}
 
 	c.collectSystem(&s)
+	s.CPUInfo, s.Sources["hardware"] = collectCPUInfo(c.root, s.CPUs, now)
+	s.Thermal, s.Sources["thermal"] = collectThermal(c.root, now)
+	c.slowMu.Lock()
+	s.Location, s.Sources["location"] = c.location, c.locationSrc
+	s.Packages, s.Sources["packages"] = c.packages, c.packagesSrc
+	c.slowMu.Unlock()
 	users := readAccounts(&s)
 	procs := scanProcesses(users)
 	summarizeProcesses(&s, procs)
@@ -163,7 +221,7 @@ func (c *Collector) Collect(ctx context.Context, force bool) Snapshot {
 	s.Web, s.Sources["web"] = c.web.summary(now)
 
 	for key, src := range s.Sources {
-		if src.Status == StatusUnavailable || src.Status == StatusPartial {
+		if (src.Status == StatusUnavailable || src.Status == StatusPartial) && src.Reason != "" {
 			s.Notices = append(s.Notices, sourceLabel(key)+": "+src.Reason)
 		}
 	}
@@ -202,6 +260,14 @@ func sourceLabel(key string) string {
 		return "Internet checks"
 	case "disks":
 		return "Storage"
+	case "thermal":
+		return "Temperature"
+	case "location":
+		return "Location"
+	case "packages":
+		return "Package updates"
+	case "hardware":
+		return "CPU details"
 	}
 	return key
 }
@@ -211,7 +277,9 @@ func (c *Collector) collectSystem(s *Snapshot) {
 		s.Uptime, _ = strconv.ParseFloat(f[0], 64)
 	}
 	s.Load = read("/proc/loadavg")
-	if lines := strings.SplitN(read("/proc/stat"), "\n", 2); len(lines) > 0 {
+	stat := read("/proc/stat")
+	s.BootTime = bootTime(stat)
+	if lines := strings.SplitN(stat, "\n", 2); len(lines) > 0 {
 		v := strings.Fields(lines[0])
 		var total, idle uint64
 		for i := 1; i < len(v) && i <= 8; i++ { // user..steal; guest is already counted in user
@@ -306,21 +374,6 @@ func collectDisks(s *Snapshot) {
 			s.Disks = append(s.Disks, d)
 		}
 	}
-}
-
-func collectServices(ctx context.Context, now time.Time) ([]ServiceFailure, Source) {
-	lines, err := command(ctx, "systemctl", "--failed", "--no-legend", "--plain", "--no-pager")
-	if err != nil {
-		return []ServiceFailure{}, unavailable("systemctl", "systemctl could not list failed units.", "LinuxLens needs systemd and access to the system D-Bus socket.", now)
-	}
-	out := []ServiceFailure{}
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		out = append(out, classifyService(line))
-	}
-	return out, ok("systemctl --failed", now)
 }
 
 var criticalUnits = []string{"ssh.service", "sshd.service", "systemd-logind.service", "systemd-networkd.service", "systemd-resolved.service", "networking.service", "NetworkManager.service", "dbus.service", "cron.service", "crond.service"}

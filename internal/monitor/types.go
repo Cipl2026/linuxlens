@@ -8,6 +8,7 @@ const (
 	StatusPartial     = "partial"
 	StatusUnavailable = "unavailable"
 	StatusDisabled    = "disabled"
+	StatusPending     = "pending" // a background check has not finished yet
 )
 
 // Source describes where one section of the dashboard got its data and,
@@ -95,11 +96,66 @@ type ListenPort struct {
 }
 
 type Network struct {
-	Name     string  `json:"name"`
-	Received uint64  `json:"received"`
-	Sent     uint64  `json:"sent"`
-	RxRate   float64 `json:"rxRate"` // bytes per second, -1 when unknown
-	TxRate   float64 `json:"txRate"`
+	Name      string  `json:"name"`
+	Received  uint64  `json:"received"`
+	Sent      uint64  `json:"sent"`
+	RxRate    float64 `json:"rxRate"` // bytes per second, -1 when unknown
+	TxRate    float64 `json:"txRate"`
+	RxPackets uint64  `json:"rxPackets"`
+	TxPackets uint64  `json:"txPackets"`
+	RxErrors  uint64  `json:"rxErrors"`
+	TxErrors  uint64  `json:"txErrors"`
+	RxDropped uint64  `json:"rxDropped"`
+	TxDropped uint64  `json:"txDropped"`
+	State     string  `json:"state"`     // up, down, unknown (from /sys/class/net/*/operstate)
+	SpeedMbps int     `json:"speedMbps"` // -1 when the driver does not report it (common on VMs)
+}
+
+// CPUInfo describes the processor as reported by /proc/cpuinfo and cpufreq.
+type CPUInfo struct {
+	Model      string  `json:"model"`
+	Logical    int     `json:"logical"`
+	Cores      int     `json:"cores"`   // physical cores, 0 when not reported
+	Sockets    int     `json:"sockets"` // 0 when not reported
+	CurrentMHz float64 `json:"currentMHz"`
+	MaxMHz     float64 `json:"maxMHz"`
+	FreqSource string  `json:"freqSource"`
+}
+
+// TempReading is one temperature sensor. Thresholds are pointers because a
+// missing threshold must not be shown as 0.
+type TempReading struct {
+	Label    string   `json:"label"`
+	Kind     string   `json:"kind"` // cpu, cpu-cores, drive, gpu, chipset, board, wireless, other
+	Chip     string   `json:"chip"`
+	Celsius  float64  `json:"celsius"`
+	High     *float64 `json:"high,omitempty"`
+	Critical *float64 `json:"critical,omitempty"`
+	Status   string   `json:"status"` // normal, high, critical, no-threshold
+	Source   string   `json:"source"`
+}
+
+type Thermal struct {
+	CPU      *TempReading  `json:"cpu"` // nil when no trustworthy CPU sensor exists
+	Readings []TempReading `json:"readings"`
+}
+
+// Location is where the server runs, as far as it can be known without guessing.
+type Location struct {
+	Provider string `json:"provider"` // e.g. "Amazon Web Services"; empty when not detected
+	Region   string `json:"region"`   // empty when unknown
+	Zone     string `json:"zone"`
+	Method   string `json:"method"` // cloud-metadata, hardware-info, none
+	Detail   string `json:"detail"`
+}
+
+// Packages summarises operating-system package updates.
+type Packages struct {
+	Manager        string    `json:"manager"`        // apt, dnf, yum, or empty
+	Updates        int       `json:"updates"`        // -1 when unknown
+	Security       int       `json:"security"`       // -1 when unknown
+	ListsRefreshed time.Time `json:"listsRefreshed"` // zero when unknown
+	LastChange     time.Time `json:"lastChange"`     // zero when unknown
 }
 
 type ServiceFailure struct {
@@ -183,6 +239,11 @@ type Snapshot struct {
 	OS              string            `json:"os"`
 	Kernel          string            `json:"kernel"`
 	Uptime          float64           `json:"uptime"`
+	BootTime        time.Time         `json:"bootTime"`
+	CPUInfo         CPUInfo           `json:"cpuInfo"`
+	Thermal         Thermal           `json:"thermal"`
+	Location        Location          `json:"location"`
+	Packages        Packages          `json:"packages"`
 	CPUs            int               `json:"cpus"`
 	CPU             float64           `json:"cpu"`
 	Load            string            `json:"load"`

@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -180,19 +181,39 @@ func summarizeTCP(entries []tcpEntry) (listening []ListenPort, peers []Peer, tot
 	return listening, peers, total
 }
 
-func parseNetDev(text string) map[string][2]uint64 {
-	out := map[string][2]uint64{}
+// netCounters are the /proc/net/dev fields LinuxLens uses.
+type netCounters struct {
+	rxBytes, rxPackets, rxErrs, rxDrop uint64
+	txBytes, txPackets, txErrs, txDrop uint64
+}
+
+func parseNetDev(text string) map[string]netCounters {
+	out := map[string]netCounters{}
 	for _, line := range strings.Split(text, "\n") {
 		name, rest, found := strings.Cut(line, ":")
 		if !found {
 			continue
 		}
 		f := strings.Fields(rest)
-		if len(f) >= 9 {
-			out[strings.TrimSpace(name)] = [2]uint64{number(f[0]), number(f[8])}
+		if len(f) >= 12 {
+			out[strings.TrimSpace(name)] = netCounters{number(f[0]), number(f[1]), number(f[2]), number(f[3]), number(f[8]), number(f[9]), number(f[10]), number(f[11])}
 		}
 	}
 	return out
+}
+
+// linkInfo reads operstate and speed; VMs often report no speed.
+func linkInfo(root, name string) (string, int) {
+	dir := filepath.Join(root, "sys/class/net", name)
+	state := read(filepath.Join(dir, "operstate"))
+	if state == "" {
+		state = "unknown"
+	}
+	speed := -1
+	if v, err := strconv.Atoi(read(filepath.Join(dir, "speed"))); err == nil && v > 0 && v < 10000000 {
+		speed = v
+	}
+	return state, speed
 }
 
 func (c *Collector) collectNetwork(ctx context.Context, s *Snapshot, force bool, now time.Time) {
@@ -205,10 +226,12 @@ func (c *Collector) collectNetwork(ctx context.Context, s *Snapshot, force bool,
 	sort.Strings(names)
 	for _, name := range names {
 		cur := counters[name]
-		n := Network{Name: name, Received: cur[0], Sent: cur[1], RxRate: -1, TxRate: -1}
-		if prev, ok := c.netPrev[name]; ok && elapsed > 0 && cur[0] >= prev[0] && cur[1] >= prev[1] {
-			n.RxRate = float64(cur[0]-prev[0]) / elapsed
-			n.TxRate = float64(cur[1]-prev[1]) / elapsed
+		n := Network{Name: name, Received: cur.rxBytes, Sent: cur.txBytes, RxRate: -1, TxRate: -1,
+			RxPackets: cur.rxPackets, TxPackets: cur.txPackets, RxErrors: cur.rxErrs, TxErrors: cur.txErrs, RxDropped: cur.rxDrop, TxDropped: cur.txDrop}
+		n.State, n.SpeedMbps = linkInfo(c.root, name)
+		if prev, ok := c.netPrev[name]; ok && elapsed > 0 && cur.rxBytes >= prev.rxBytes && cur.txBytes >= prev.txBytes {
+			n.RxRate = float64(cur.rxBytes-prev.rxBytes) / elapsed
+			n.TxRate = float64(cur.txBytes-prev.txBytes) / elapsed
 		}
 		s.Network = append(s.Network, n)
 	}

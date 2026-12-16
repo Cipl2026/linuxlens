@@ -15,6 +15,7 @@
     <a href="#users" data-page="users">♙ <span>Users &amp; logins</span></a>
     <a href="#network" data-page="network">⇄ <span>IPs &amp; internet</span></a>
     <a href="#resources" data-page="resources">▥ <span>RAM &amp; storage</span></a>
+    <a href="#hardware" data-page="hardware">♨ <span>Hardware &amp; health</span></a>
     <a href="#services" data-page="services">⚙ <span>Apps &amp; services</span></a>
   </nav>
   <div class="aside-bottom"><span class="dot"></span> Read-only agent<p>See your server. Understand it.</p></div>
@@ -47,7 +48,7 @@
     <article><div class="card-head"><div><h2>What should you check next?</h2><p>Practical next steps based on the latest readings.</p></div><span class="badge neutral">Action list</span></div><div id="actions"></div></article>
     <article><div class="card-head"><div><h2>Server details</h2><p>Which machine is reporting this data?</p></div></div><div id="identity"></div></article>
   </div>
-  <article class="question-card"><h2>Find the answer you need</h2><div class="question-links"><a href="#users">Who is logged in, and who tried to? <span>→</span></a><a href="#network">Which ports are open and who is connected? <span>→</span></a><a href="#resources">How much memory and storage are available? <span>→</span></a><a href="#services">Which apps use the most memory? <span>→</span></a></div></article>
+  <article class="question-card"><h2>Find the answer you need</h2><div class="question-links"><a href="#users">Who is logged in, and who tried to? <span>→</span></a><a href="#network">Which ports are open and who is connected? <span>→</span></a><a href="#resources">How much memory and storage are available? <span>→</span></a><a href="#hardware">How hot is the CPU, and where is this server? <span>→</span></a><a href="#services">Which apps use the most memory? <span>→</span></a></div></article>
   <details class="collection-notes"><summary id="notes-summary">Reading notes · where each number comes from</summary><ul id="notices"></ul></details>
 </section>
 
@@ -96,7 +97,7 @@
     <article><h2>Is the server connected to the internet?</h2><p>DNS and an outbound connection are checked once a minute.</p><div id="connectivity"></div><p class="footnote">A failed check can also mean a firewall or the destination blocked it.</p></article>
     <article><h2>Browsers viewing this dashboard</h2><p>Page loads since LinuxLens started. Browser details are self-reported by the browser.</p><div id="dashboard-visitors"></div></article>
   </div>
-  <article><h2>How much data is moving?</h2><p>“Now” is the average over the last 10 seconds. Totals count since the interface started or reset.</p><div id="interfaces"></div></article>
+  <article><h2>How much data is moving?</h2><p>“Now” is the average over the last 10 seconds. Totals, packet counts, errors and drops count since the interface started or reset. A few drops are normal; steadily rising errors can point to a network or driver problem.</p><div id="interfaces"></div></article>
 </section>
 
 <section class="page" data-view="resources" hidden>
@@ -105,6 +106,47 @@
   <div class="columns">
     <article><h2>Resource usage over time</h2><p>CPU, RAM used, and root disk used · up to one hour since LinuxLens started</p><div class="chart-legend"><span><i class="cpu-key"></i>CPU</span><span><i class="ram-key"></i>RAM used</span><span><i class="disk-key"></i>Root disk used</span></div><div id="chart-wrap"><div class="chart-labels"><span>100%</span><span>50%</span><span>0%</span></div><svg id="chart" viewBox="0 0 600 150" role="img" aria-label="CPU, memory and disk usage history"></svg></div><p id="chart-note" class="footnote"></p></article>
     <article><h2>What these numbers mean</h2><div class="explanation"><b>CPU</b><p>How busy the processor is. A single spike does not confirm a problem.</p><b>RAM available</b><p>Memory available for new work. Linux also uses spare memory for caching, which is normal.</p><b>Storage available</b><p>Space that ordinary programs can still write.</p><b>Inodes</b><p>Each file uses one. A disk with millions of tiny files can run out of inodes before space.</p><b>Swap</b><p>Disk space used as extra memory. Swap usage alone does not confirm a slowdown.</p></div></article>
+  </div>
+</section>
+
+<section class="page" data-view="hardware" hidden>
+  <div id="hardware-cards" class="metrics"></div>
+  <div class="columns">
+    <article>
+      <h2>How hot is the hardware?</h2>
+      <p>Temperatures from the sensors this machine exposes. A sensor is called “CPU” only when its driver is known to measure the processor. Warnings appear only when the sensor reports its own limits.</p>
+      <div id="thermal-source"></div>
+      <div id="thermal"></div>
+    </article>
+    <article>
+      <h2>Where is this server?</h2>
+      <p>From the cloud provider’s own instance metadata when available. LinuxLens does not guess location from IP addresses.</p>
+      <div id="location-source"></div>
+      <div id="location"></div>
+    </article>
+  </div>
+  <div class="columns">
+    <article>
+      <h2>Processor</h2>
+      <div id="hardware-source"></div>
+      <div id="cpu-details"></div>
+    </article>
+    <article>
+      <h2>What does “load” mean?</h2>
+      <div id="load-explained"></div>
+    </article>
+  </div>
+  <div class="columns">
+    <article>
+      <h2>Operating system updates</h2>
+      <p>Read-only checks: LinuxLens never downloads package lists or installs anything. Counts are only as fresh as the last time the package lists were refreshed.</p>
+      <div id="packages-source"></div>
+      <div id="packages"></div>
+    </article>
+    <article>
+      <h2>Uptime</h2>
+      <div id="boot"></div>
+    </article>
   </div>
 </section>
 

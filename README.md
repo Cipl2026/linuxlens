@@ -66,7 +66,7 @@ Built-in protections:
 - **No firewall changes by default.** The installer prints the exact UFW or firewalld command instead. `--open-firewall` adds rules **only** for the `--allow` addresses, never for "anywhere". Older installers ran `ufw allow 9070/tcp`; the installer warns if that rule still exists (`sudo ufw delete allow 9070/tcp` removes it).
 - **Forced refresh is rate-limited** (one full re-read per 15 seconds), so visitors cannot make the server re-scan logs continuously.
 - The dashboard is plain HTTP. Over the internet, prefer an SSH tunnel or VPN. If you put it behind a TLS reverse proxy, bind LinuxLens to `127.0.0.1` and add any sign-in at the proxy.
-- Optional extra layer, enforced by systemd: `sudo systemctl edit linuxlens` and add `IPAddressDeny=any` plus `IPAddressAllow=localhost 203.0.113.5`. This also blocks the outbound internet checks unless you allow their targets or set `LINUXLENS_PROBES=false`.
+- Optional extra layer, enforced by systemd: `sudo systemctl edit linuxlens` and add `IPAddressDeny=any` plus `IPAddressAllow=localhost 203.0.113.5`. This also blocks the outbound internet checks unless you allow their targets or set `LINUXLENS_PROBES=false`, and the cloud location lookup unless you add `169.254.169.254` to `IPAddressAllow`.
 
 ## Settings
 
@@ -80,6 +80,8 @@ Settings live in `/etc/linuxlens/linuxlens.env` and survive upgrades. After edit
 | `LINUXLENS_WEB_LOGS` | standard Nginx/Apache paths | Comma-separated access-log globs. |
 | `LINUXLENS_PROBES` | `true` | DNS and internet checks, once a minute. |
 | `LINUXLENS_DNS_PROBE` / `LINUXLENS_TCP_PROBE` | `example.com` / `1.1.1.1:443` | Targets of those checks. |
+| `LINUXLENS_CLOUD_METADATA` | `true` | Ask the cloud provider's link-local metadata service (`169.254.169.254`) for region and zone, every 6 hours. Only used when the hardware identifies a known provider. |
+| `LINUXLENS_PACKAGE_UPDATES` | `true` | Count pending OS updates with a read-only simulation, every 6 hours. Last-refresh and last-install times are still shown when this is off. |
 
 The same options exist as flags (`linuxlens -help`).
 
@@ -90,13 +92,30 @@ The same options exist as flags (`linuxlens -help`).
 | Overview, RAM & storage | CPU, load, memory, swap, disks (space and inodes), 1-hour history | `/proc`, `statfs` | Nothing special |
 | Users & logins: live | Who is signed in now and which programs run in their terminals | `who -u`, falling back to `loginctl` | Readable `/run/utmp` or systemd-logind |
 | Users & logins: history | SSH sign-ins over 24 hours: **successful**, **failed** (wrong password or key) and **rejected** (unknown users, scanners, connections closed before authentication) | systemd journal, falling back to `/var/log/auth.log` or `/var/log/secure` | `systemd-journal` group (set in the service) |
-| IPs & internet | Listening ports, current TCP connections (inbound/outbound), traffic rate per interface, DNS and internet checks | `/proc/net` | Nothing special |
+| IPs & internet | Listening ports, current TCP connections (inbound/outbound), traffic rate, link state, speed, packet, error and drop counters per interface, DNS and internet checks | `/proc/net`, `/sys/class/net` | Nothing special |
 | IPs & internet: website | Requests, 4xx/5xx, bots and scripts, top client IPs and paths (query strings removed) | Nginx/Apache access logs, read incrementally | Readable logs (see below) |
-| Apps & services | Failed systemd units with a priority; programs grouped by name with total memory | `systemctl --failed`, `/proc` | systemd |
+| Hardware & health | CPU temperature and other sensors, server location (provider, region, zone), processor model and frequency, load explained against the CPU count, OS update counts, last boot and uptime | `/sys/class/hwmon`, `/sys/class/thermal`, `/sys/class/dmi/id`, cloud metadata, `/proc/cpuinfo`, `/proc/stat`, apt/dnf | Nothing special (see below) |
+| Apps & services | Failed systemd units with a priority; programs grouped by name with total memory | `systemctl --failed` (falls back to the systemd journal), `/proc` | systemd |
 
 Each section shows its source and when it was read. When something is unavailable, the page says why and what to check, and **Overview → Reading notes** lists the status of every source.
 
 Things LinuxLens deliberately does not claim: an IP address does not identify a person or device; a TCP connection is not a website visit; browser and device are guesses from the User-Agent; bot detection is approximate; the commands people typed and files they opened are not recorded.
+
+### Hardware & health readings
+
+The overview only gets a few rows (location, CPU temperature, package updates, up since); details are on **Hardware & health**. Nothing here needs root, extra packages or `lm-sensors`.
+
+- **CPU temperature** comes from the kernel's sensor drivers in `/sys/class/hwmon`, plus `/sys/class/thermal` zones that are not already covered. A reading is called "CPU" only when its driver is known to measure the processor (`coretemp`, `k10temp`, `zenpower`, `cpu_thermal`, `x86_pkg_temp`). Other sensors (NVMe drives, chipset, ACPI zones) are listed with their own names; a generic ACPI zone is never labelled as the CPU. Values outside 0.5–126.5 °C are treated as broken and skipped. Per-core readings are summarised as the hottest core. **High** and **critical** appear only when the sensor reports its own limits (high = at its "max", or within 10 °C of its critical limit); without limits the reading shows "No limit reported" and never a warning. Each value is one sample, so a short spike under load is normal.
+- **Why temperature is "Not detected" on cloud VMs**: the physical CPU belongs to the provider, and almost no cloud hypervisor (EC2, GCP, Azure, DigitalOcean, Hetzner Cloud…) passes its sensors to the guest. This is expected and is not a fault.
+- **Location** is read only from the provider's own instance metadata service at the fixed link-local address `169.254.169.254`, and only when `/sys/class/dmi/id` identifies a supported provider (AWS with IMDSv2 tokens, Google Cloud, Azure, DigitalOcean, Oracle Cloud, Hetzner). Requests bypass any proxy, never follow redirects, time out after 2 seconds and accept only short plain values. The address cannot be configured. On other machines location shows **Unknown**: LinuxLens does not guess from IP addresses and makes no request to geolocation services. Region is the provider's data-centre area, not a street address. Set `LINUXLENS_CLOUD_METADATA=false` to show only the provider name.
+- **Processor** model and counts come from `/proc/cpuinfo`; frequency from `/sys/devices/system/cpu/*/cpufreq` when the kernel exposes it, otherwise the nominal speed in `/proc/cpuinfo` (common on VMs).
+- **Load** is shown next to the logical CPU count: a 1-minute load equal to the count means every CPU is busy on average.
+- **Package updates** run `apt-get -s upgrade` (a simulation that changes nothing and needs no lock) or `dnf/yum -C check-update` (cached metadata only, no downloads). LinuxLens never refreshes package lists, so counts are only as fresh as the last `apt update`/`dnf makecache`, and that time is shown. On RHEL-family systems the cache is often root-only; the page then explains that counts are unavailable and still shows the last install time.
+- **Boot time** is `btime` in `/proc/stat`.
+
+### Service user
+
+The service runs as a fixed system user, `linuxlens` (no shell, no home, no password), created by the installer. Earlier versions used `DynamicUser=yes`, but systems with the classic `dbus-daemon` (for example Ubuntu 22.04) cannot identify dynamic users and drop their D-Bus connections, so `systemctl --failed` failed with "Transport endpoint is not connected" and failed services showed as unavailable. No capability or privilege was added; every other sandbox setting is unchanged. If `systemctl` still cannot be reached, LinuxLens falls back to the journal (units that failed in the last 24 hours) and shows a hint. `install.sh --uninstall --purge` removes the user.
 
 ### Distribution notes
 
@@ -132,14 +151,17 @@ sudo systemd-analyze security linuxlens                # sandbox score
 - **421 "unrecognised host name"**: open the dashboard by IP, or add the name to `LINUXLENS_ALLOWED_HOSTS`.
 - **SSH history unavailable or partial**: `sudo journalctl -u linuxlens -n 50`; make sure the unit still has `SupplementaryGroups=systemd-journal`. Journal retention also limits how far back history goes.
 - **Website requests unavailable**: see the distribution notes above, or set `LINUXLENS_WEB_LOGS`.
+- **Failed services partial, with a D-Bus error**: re-run the installer so the service uses the `linuxlens` user instead of `DynamicUser`, then `sudo systemctl restart linuxlens`. Check `systemctl status dbus.socket` if the error says the bus does not exist.
+- **Location partial**: the metadata service did not answer within 2 seconds. Check that an `IPAddressDeny` drop-in or a host firewall does not block `169.254.169.254`, and on AWS that IMDS is enabled (hop limit 1 is fine).
+- **Package updates partial**: the package tool could not run as the `linuxlens` user (common with root-only dnf caches). Counts stay unavailable; nothing else is affected.
 
 ## Development
 
 ```sh
-make test       # go test -race ./...
-make lint       # gofmt, go vet, shellcheck
-make run        # http://127.0.0.1:9070 (non-Linux machines show a preview with example data)
-make release    # all release binaries + checksums.txt in dist/
+go test -race ./...            # unit tests (fixture-based; no real sensors or cloud needed)
+gofmt -l . && go vet ./...     # formatting and static checks
+shellcheck install.sh
+go run ./cmd/linuxlens         # http://127.0.0.1:9070 (non-Linux machines show a preview with example data)
 ```
 
 Layout: `cmd/linuxlens` (flags, embedded web UI in `assets/`), `internal/monitor` (collectors and log parsers, tests with fixtures in `testdata/`), `internal/server` (HTTP API, allowlist, host check), `deploy/` (systemd unit embedded in the binary, example settings), `install.sh`.

@@ -137,10 +137,13 @@ func TestVisitorLogIsBounded(t *testing.T) {
 }
 
 func TestUnitFile(t *testing.T) {
-	for _, want := range []string{"EnvironmentFile=-/etc/linuxlens/linuxlens.env", "ExecStart=/usr/local/bin/linuxlens\n", "SupplementaryGroups=systemd-journal adm", "ProtectHome=read-only", "DynamicUser=yes"} {
+	for _, want := range []string{"EnvironmentFile=-/etc/linuxlens/linuxlens.env", "ExecStart=/usr/local/bin/linuxlens\n", "SupplementaryGroups=systemd-journal adm", "ProtectHome=read-only", "User=linuxlens", "NoNewPrivileges=yes", "ProtectSystem=strict", "PrivateTmp=yes", "CapabilityBoundingSet=\n", "RemoveIPC=yes"} {
 		if !strings.Contains(deploy.Unit, want) {
 			t.Errorf("unit file missing %q", want)
 		}
+	}
+	if strings.Contains(deploy.Unit, "\nDynamicUser=yes") {
+		t.Error("DynamicUser breaks systemctl over classic dbus-daemon; use the static linuxlens user")
 	}
 	if strings.Contains(deploy.Unit, "0.0.0.0") {
 		t.Error("unit file must not hardcode a listen address; it comes from linuxlens.env")

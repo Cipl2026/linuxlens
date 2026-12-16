@@ -10,7 +10,13 @@ Wants=network-online.target
 Type=simple
 EnvironmentFile=-/etc/linuxlens/linuxlens.env
 ExecStart=/usr/local/bin/linuxlens
-DynamicUser=yes
+# A fixed, unprivileged system user created by the installer (no shell, no
+# home, no password). It replaces DynamicUser=yes: classic dbus-daemon cannot
+# identify dynamic users and drops their connections, which made
+# "systemctl --failed" fail. The sandbox below is otherwise unchanged.
+User=linuxlens
+Group=linuxlens
+RemoveIPC=yes
 # systemd-journal: SSH history from the journal. adm: /var/log/auth.log and
 # Nginx/Apache logs on Debian/Ubuntu. The installer drops groups that do not exist.
 SupplementaryGroups=systemd-journal adm

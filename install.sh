@@ -95,7 +95,10 @@ if [[ "$UNINSTALL" == true ]]; then
   systemctl daemon-reload
   if [[ "$PURGE" == true ]]; then
     rm -rf "$CONFIG_DIR"
-    say "Removed LinuxLens, its service and its settings."
+    if getent passwd linuxlens >/dev/null 2>&1 && command -v userdel >/dev/null 2>&1; then
+      userdel linuxlens 2>/dev/null || true
+    fi
+    say "Removed LinuxLens, its service, its settings and the linuxlens user."
   else
     say "Removed LinuxLens and its service. Settings kept in $CONFIG_DIR (use --purge to remove)."
   fi
@@ -323,6 +326,19 @@ LISTEN_HOST="${LISTEN_HOST#[}"; LISTEN_HOST="${LISTEN_HOST%]}"
 # ---------------------------------------------------------------- install
 install -o root -g root -m 0755 "$TMP_DIR/linuxlens" "$INSTALL_PATH.new"
 mv -f "$INSTALL_PATH.new" "$INSTALL_PATH"
+
+# A fixed unprivileged system user (no shell, no home, locked password).
+if ! getent passwd linuxlens >/dev/null 2>&1; then
+  NOLOGIN="$(command -v nologin || echo /bin/false)"
+  if command -v useradd >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell "$NOLOGIN" --comment "LinuxLens read-only monitor" linuxlens
+  elif command -v adduser >/dev/null 2>&1; then
+    adduser -S -D -H -h /nonexistent -s "$NOLOGIN" linuxlens 2>/dev/null || adduser --system --group --no-create-home --home /nonexistent --shell "$NOLOGIN" linuxlens
+  else
+    fail "Could not create the 'linuxlens' system user: useradd is missing."
+  fi
+  say "Created the unprivileged system user 'linuxlens'."
+fi
 
 # Write the unit embedded in the binary, keeping only groups that exist here.
 GROUPS_FOUND=()

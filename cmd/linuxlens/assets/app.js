@@ -24,12 +24,28 @@ const metric = (name, value, description, p = null, status = '') =>
   `<article class="metric"><div class="metric-label"><span>${esc(name)}</span>${status ? badge(status, p >= 85 ? 'warn' : 'neutral') : ''}</div><strong>${esc(value)}</strong>${p === null ? '' : `<div class="bar"><i class="${p >= 85 ? 'warning' : ''}" style="width:${p}%"></i></div>`}<p>${esc(description)}</p></article>`;
 const list = value => Array.isArray(value) && value.length ? value.join(', ') : '—';
 const timeOf = t => t ? new Date(t).toLocaleTimeString() : '—';
+const validTime = t => t && !String(t).startsWith('0001-');
+const dateOf = t => validTime(t) ? new Date(t).toLocaleString() : 'Unknown';
+const ago = t => {
+  if (!validTime(t)) return 'Unknown';
+  const days = (Date.now() - new Date(t).getTime()) / 86400000;
+  return days < 1 ? 'today' : days < 2 ? 'yesterday' : `${Math.floor(days)} days ago`;
+};
+const duration = seconds => {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '—';
+  const d = Math.floor(seconds / 86400), h = Math.floor(seconds % 86400 / 3600), m = Math.floor(seconds % 3600 / 60);
+  return d ? `${d} day${d === 1 ? '' : 's'} ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
+};
+const celsius = c => Number.isFinite(c) ? `${c.toFixed(1)} °C` : '—';
+const tempStatusLabel = s => ({normal: 'Normal', high: 'High (near the sensor’s limit)', critical: 'At or above the sensor’s critical limit', 'no-threshold': 'No limit reported'}[s] || '—');
+const locationText = loc => !loc || (!loc.provider && !loc.region) ? 'Unknown' : loc.region ? `${loc.provider} · ${loc.region}` : `${loc.provider} · region unknown`;
 
 const pages = {
   overview: ['Server overview', 'Your server at a glance.', 'Understand what is working, what needs attention, and what to check next.'],
   users: ['Users & logins', 'Who is using your server?', 'Current login sessions, SSH sign-in history, and local accounts.'],
   network: ['IPs & internet', 'Where is your server traffic coming from?', 'Open ports, current connections, website requests, and internet checks.'],
   resources: ['RAM & storage', 'How much capacity is available?', 'CPU activity, available memory, and disk space, explained simply.'],
+  hardware: ['Hardware & health', 'What is this machine, and is it healthy?', 'Temperature, location, processor, load, updates, and uptime.'],
   services: ['Apps & services', 'Which applications need attention?', 'Failed services and the programs using the most memory.'],
 };
 
@@ -57,8 +73,8 @@ navigate();
 function sourceLine(src) {
   if (!src) return '';
   const when = src.collectedAt ? ` · as of ${timeOf(src.collectedAt)}` : '';
-  const label = {ok: 'Source', partial: 'Partial data', unavailable: 'Unavailable', disabled: 'Turned off'}[src.status] || 'Source';
-  const text = src.status === 'ok' ? `${src.source || ''}${when}` : `${src.reason || ''}${when}`;
+  const label = {ok: 'Source', partial: 'Partial data', unavailable: 'Unavailable', disabled: 'Turned off', pending: 'Checking'}[src.status] || 'Source';
+  const text = src.status === 'ok' ? `${src.source || ''}${src.reason ? ` · ${src.reason}` : ''}${when}` : `${src.reason || ''}${when}`;
   return `<p class="source-line ${esc(src.status)}"><b>${esc(label)}:</b> ${esc(text)}${src.hint && src.status !== 'ok' ? `<br>${esc(src.hint)}` : ''}</p>`;
 }
 
@@ -105,7 +121,14 @@ function render(s) {
   if (serviceOK && info.length) actions.push(['Low-priority maintenance item', `${info.length} optional update-related service(s) failed. This does not by itself mean the server is unavailable.`, '#services']);
   if (supported && ssh.available && ssh.failed + ssh.probes >= 50) actions.push(['Your SSH port is being probed', `${ssh.failed} failed sign-ins and ${ssh.probes} rejected connections in 24 hours. This is common on public servers; key-only login and a firewall limit the risk.`, '#users']);
   if (supported && probes.internet === 'unreachable') actions.push(['Check external connectivity', 'The internet check failed. Check routing, firewall rules, and destination availability.', '#network']);
-  const incomplete = Object.entries(src).filter(([, v]) => v.status === 'unavailable' || v.status === 'partial');
+  const thermal = s.thermal || {readings: []};
+  const hot = (thermal.readings || []).filter(r => r.status === 'critical' || r.status === 'high');
+  if (supported && hot.length) actions.push([hot.some(r => r.status === 'critical') ? 'A temperature sensor is at its critical limit' : 'A temperature sensor is running hot', `${hot.map(r => `${r.label} ${celsius(r.celsius)}`).join(', ')}. Check cooling and sustained load; one brief reading does not confirm a fault.`, '#hardware']);
+  const pk = s.packages || {};
+  if (supported && pk.security > 0) actions.push(['Security updates are available', `${pk.security} security update(s) are waiting. LinuxLens does not install them; plan an update window.`, '#hardware']);
+  // Missing sensors and unknown location are normal on cloud VMs, so they do not count as needing attention.
+  const expectedGaps = ['thermal', 'location'];
+  const incomplete = Object.entries(src).filter(([k, v]) => !expectedGaps.includes(k) && (v.status === 'unavailable' || v.status === 'partial'));
   if (supported && incomplete.length) actions.push(['Some readings are incomplete', `${incomplete.length} data source(s) are unavailable or partial. Open "Reading notes" below for what to check.`, '#overview']);
   if (!actions.length) actions.push(['No threshold alerts in the current readings', 'Keep reviewing activity and trends. These checks cover resource thresholds, not a full security or health assessment.', '#resources']);
   $('actions').innerHTML = actions.map((a, i) => `<a class="action" href="${a[2]}"><span class="number">${i + 1}</span><div><b>${esc(a[0])} →</b><p>${esc(a[1])}</p></div></a>`).join('');
@@ -128,8 +151,12 @@ function render(s) {
   $('resource-cards').innerHTML = cpuCard + memoryCard + diskCard +
     metric('Swap usage', supported && s.memory?.total ? (s.memory.swapTotal ? bytes(swapUsed) : 'No swap') : '—', supported && s.memory?.total ? (s.memory.swapTotal ? `${bytes(s.memory.swapTotal)} configured swap.` : 'This server has no swap configured.') : 'Linux memory readings are required.');
 
-  const uptime = supported ? `${Math.floor(s.uptime / 86400)} days ${Math.floor(s.uptime % 86400 / 3600)} hours` : 'Not collected';
-  $('identity').innerHTML = row('Machine', s.host) + row('Operating system', s.os || 'Unknown') + row('Kernel', s.kernel || 'Not collected') + row('Server uptime', uptime) + row('Server time zone', s.timeZone || '—') + row('LinuxLens version', s.version || '—');
+  const uptime = supported ? `up ${duration(s.uptime)}` : 'Not collected';
+  const cpuTemp = thermal.cpu ? `${celsius(thermal.cpu.celsius)} (${thermal.cpu.label})` : src.thermal?.status === 'pending' ? 'Checking…' : 'Not detected';
+  const updatesText = pk.updates > 0 ? `${pk.updates} available${pk.security > 0 ? `, ${pk.security} security` : ''}` : pk.updates === 0 ? 'Up to date (as of the last list refresh)' : src.packages?.status === 'pending' ? 'Checking…' : 'Unknown';
+  $('identity').innerHTML = row('Machine', s.host) + row('Operating system', s.os || 'Unknown') + row('Location', src.location?.status === 'pending' ? 'Checking…' : locationText(s.location)) +
+    row('CPU temperature', cpuTemp) + row('Package updates', updatesText) + row('Up since', validTime(s.bootTime) ? `${dateOf(s.bootTime)} (${uptime})` : uptime) +
+    row('Kernel', s.kernel || 'Not collected') + row('Server time zone', s.timeZone || '—') + row('LinuxLens version', s.version || '—');
 
   // Users & logins.
   const sshValue = n => ssh.available ? String(n) : '—';
@@ -202,17 +229,24 @@ function render(s) {
       row(`DNS · ${probes.dnsTarget || 'example.com'}`, probes.dns === 'reachable' ? 'Lookup successful' : 'Lookup failed') +
       row('Last checked', timeOf(probes.checkedAt));
   $('interfaces').innerHTML = !supported ? unavailable('Network transfer', 'system') : s.network.length
-    ? table(['Interface', 'Download now', 'Upload now', 'Received since start', 'Sent since start'], s.network.map(n => [n.name, rate(n.rxRate), rate(n.txRate), bytes(n.received), bytes(n.sent)]))
+    ? table(['Interface', 'Link', 'Download now', 'Upload now', 'Received', 'Sent', 'Packets in / out', 'Errors in / out', 'Dropped in / out'], s.network.map(n => [
+      n.name, `${n.state || 'unknown'}${n.speedMbps > 0 ? ` · ${n.speedMbps >= 1000 ? n.speedMbps / 1000 + ' Gb/s' : n.speedMbps + ' Mb/s'}` : ''}`,
+      rate(n.rxRate), rate(n.txRate), bytes(n.received), bytes(n.sent),
+      `${(n.rxPackets ?? 0).toLocaleString()} / ${(n.txPackets ?? 0).toLocaleString()}`, `${n.rxErrors ?? 0} / ${n.txErrors ?? 0}`, `${n.rxDropped ?? 0} / ${n.txDropped ?? 0}`]))
     : empty('Interface readings are unavailable.', 'Check that /proc/net/dev is readable.');
 
   // RAM & storage.
   $('disks').innerHTML = !supported ? unavailable('Storage', 'disks') : s.disks.length
-    ? table(['Filesystem', 'Available space', 'Total capacity', 'Space status', 'File slots (inodes) used'], s.disks.map(d => {
+    ? table(['Filesystem', 'Type', 'Available space', 'Total capacity', 'Space used', 'File slots (inodes) used', 'Status'], s.disks.map(d => {
       const used = percent(d.total - d.free, d.total);
       const inodes = d.inodesTotal ? percent(d.inodesTotal - d.inodesFree, d.inodesTotal) : null;
-      return [d.mount, bytes(d.free), bytes(d.total), used >= 85 ? 'Less than 15% available' : 'At least 15% available', inodes === null ? 'Not reported' : `${inodes.toFixed(0)}%`];
+      const status = used >= 85 || inodes >= 85 ? 'Running low' : 'OK';
+      return [d.mount, d.fsType || '—', bytes(d.free), bytes(d.total), used === null ? '—' : `${used.toFixed(0)}%`, inodes === null ? 'Not reported by this filesystem' : `${inodes.toFixed(0)}%`, status];
     }))
     : unavailable('Storage', 'disks');
+
+  // Hardware & health.
+  renderHardware(s, supported, src, unavailable);
 
   // Apps & services.
   const groups = s.processGroups || [];
@@ -227,17 +261,75 @@ function render(s) {
     : empty('No failed services were reported.', 'This is the systemd failed-state reading. It does not check the internal health of every application.', 'NO FAILURES REPORTED');
 
   // Reading notes: every source with its status.
-  const names = {system: 'CPU, memory & processes', disks: 'Storage', sessions: 'Login sessions', ssh: 'SSH history', web: 'Website requests', services: 'Failed services', connections: 'Ports & connections', probes: 'Internet checks'};
+  const names = {system: 'CPU, memory & processes', hardware: 'CPU details', thermal: 'Temperature sensors', location: 'Location', packages: 'Package updates', disks: 'Storage', sessions: 'Login sessions', ssh: 'SSH history', web: 'Website requests', services: 'Failed services', connections: 'Ports & connections', probes: 'Internet checks'};
   const notes = Object.keys(names).filter(k => src[k]).map(k => {
     const v = src[k];
-    const status = {ok: '✓', partial: '◐', unavailable: '✕', disabled: '–'}[v.status] || '?';
-    return `<li><b>${status} ${esc(names[k])}</b> — ${esc(v.status === 'ok' ? v.source : v.reason)}${v.hint && v.status !== 'ok' ? ` <span class="hint">${esc(v.hint)}</span>` : ''}</li>`;
+    const status = {ok: '✓', partial: '◐', unavailable: '✕', disabled: '–', pending: '…'}[v.status] || '?';
+    return `<li><b>${status} ${esc(names[k])}</b> — ${esc(v.status === 'ok' ? v.source + (v.reason ? ` · ${v.reason}` : '') : v.reason)}${v.hint && v.status !== 'ok' ? ` <span class="hint">${esc(v.hint)}</span>` : ''}</li>`;
   });
   $('notices').innerHTML = notes.length ? notes.join('') : (s.notices || []).map(n => `<li>${esc(n)}</li>`).join('');
   $('notes-summary').textContent = incomplete.length ? `Reading notes · ${incomplete.length} source(s) need attention` : 'Reading notes · where each number comes from';
 
   renderChart(supported);
   filterTables();
+}
+
+function renderHardware(s, supported, src, unavailable) {
+  const thermal = s.thermal || {readings: []};
+  const cpu = s.cpuInfo || {};
+  const loc = s.location || {};
+  const pk = s.packages || {};
+  const load = String(s.load || '').split(' ').slice(0, 3).map(Number);
+  const perCore = Number.isFinite(load[0]) && s.cpus ? load[0] / s.cpus : null;
+  const pending = key => src[key]?.status === 'pending';
+
+  $('hardware-cards').innerHTML =
+    metric('CPU temperature', !supported ? '—' : thermal.cpu ? celsius(thermal.cpu.celsius) : pending('thermal') ? 'Checking…' : 'Not detected',
+      thermal.cpu ? `${thermal.cpu.label} · ${tempStatusLabel(thermal.cpu.status)}` : 'Many cloud VMs do not expose CPU temperature.', null,
+      thermal.cpu && (thermal.cpu.status === 'high' || thermal.cpu.status === 'critical') ? 'Check cooling' : '') +
+    metric('Location', !supported ? '—' : pending('location') ? 'Checking…' : loc.region || 'Unknown', loc.provider ? `${loc.provider}${loc.method === 'cloud-metadata' ? ' · from cloud metadata' : ' · from hardware info'}` : 'Not a recognised cloud VM.') +
+    metric('Load per CPU core', perCore === null ? '—' : perCore.toFixed(2), perCore === null ? 'Load average unavailable.' : `1-minute load ${load[0].toFixed(2)} across ${s.cpus} logical CPUs.`, null, perCore !== null && perCore > 1.5 ? 'Busy' : '') +
+    metric('Up for', supported ? duration(s.uptime) : '—', validTime(s.bootTime) ? `Last boot ${dateOf(s.bootTime)}` : 'Boot time unavailable.');
+
+  // Temperatures.
+  $('thermal-source').innerHTML = sourceLine(src.thermal);
+  const readings = thermal.readings || [];
+  $('thermal').innerHTML = !supported ? unavailable('Temperature', 'thermal') : readings.length
+    ? table(['Sensor', 'Temperature', 'Sensor limit', 'Status'], readings.map(r => [r.label, celsius(r.celsius),
+      r.critical ? `critical ${celsius(r.critical)}${r.high ? `, high ${celsius(r.high)}` : ''}` : r.high ? `high ${celsius(r.high)}` : 'Not reported', tempStatusLabel(r.status)]))
+      + '<p class="footnote">“High” means at the sensor’s own high limit or within 10 °C of its critical limit. This is a single reading; short spikes under load are normal.</p>'
+    : empty('No temperature sensors were found.', src.thermal?.reason || 'This machine does not expose temperature sensors.', 'NOT DETECTED', src.thermal?.hint || '');
+
+  // Location.
+  $('location-source').innerHTML = sourceLine(src.location);
+  $('location').innerHTML = !supported ? unavailable('Location', 'location') : pending('location') ? empty('Checking…', 'Location is looked up once at start-up and every few hours.', 'PENDING')
+    : row('Provider', loc.provider || 'Not detected') + row('Region', loc.region || 'Unknown') + row('Zone', loc.zone || '—') +
+      row('How this was found', loc.method === 'cloud-metadata' ? 'Cloud provider metadata (reliable)' : loc.method === 'hardware-info' ? 'Hardware info only (provider, not region)' : 'Not determined') +
+      `<p class="footnote">${esc(loc.detail || '')} The region is the provider’s data-centre area, not a street address.</p>`;
+
+  // Processor.
+  $('hardware-source').innerHTML = sourceLine(src.hardware);
+  const mhz = v => v > 0 ? (v >= 1000 ? `${(v / 1000).toFixed(2)} GHz` : `${v.toFixed(0)} MHz`) : 'Not reported';
+  $('cpu-details').innerHTML = !supported ? unavailable('Processor', 'hardware')
+    : row('Model', cpu.model || 'Not reported') + row('Logical CPUs', cpu.logical || s.cpus || '—') + row('Physical cores', cpu.cores || 'Not reported') +
+      row('Sockets', cpu.sockets || 'Not reported') + row('Current frequency', mhz(cpu.currentMHz)) + row('Maximum frequency', mhz(cpu.maxMHz)) +
+      (cpu.freqSource ? `<p class="footnote">Frequency from ${esc(cpu.freqSource)}.</p>` : '');
+
+  // Load.
+  $('load-explained').innerHTML = !supported || !Number.isFinite(load[0]) ? unavailable('Load average', 'system')
+    : row('Last 1 minute', load[0].toFixed(2)) + row('Last 5 minutes', load[1].toFixed(2)) + row('Last 15 minutes', load[2].toFixed(2)) + row('Logical CPUs', s.cpus) +
+      `<p class="footnote">Load is the average number of tasks running or waiting (including waiting for disk). Compare it with the CPU count: ${s.cpus} means every CPU is busy on average. Below that the server keeps up; well above it for 15 minutes, work is queueing. Short peaks are normal.</p>`;
+
+  // Packages.
+  $('packages-source').innerHTML = sourceLine(src.packages);
+  $('packages').innerHTML = !supported ? unavailable('Package updates', 'packages') : pending('packages') ? empty('Checking…', 'This runs at start-up and every few hours.', 'PENDING')
+    : !pk.manager ? unavailable('Package updates', 'packages')
+    : row('Package manager', pk.manager) + row('Updates available', pk.updates >= 0 ? pk.updates : 'Unknown') + row('Security updates', pk.security >= 0 ? pk.security : 'Unknown') +
+      row('Package lists last refreshed', validTime(pk.listsRefreshed) ? `${dateOf(pk.listsRefreshed)} (${ago(pk.listsRefreshed)})` : 'Unknown') +
+      row('Packages last installed or upgraded', validTime(pk.lastChange) ? `${dateOf(pk.lastChange)} (${ago(pk.lastChange)})` : 'Unknown');
+
+  $('boot').innerHTML = !supported ? unavailable('Uptime', 'system') : row('Last boot', dateOf(s.bootTime)) + row('Running for', duration(s.uptime)) +
+    '<p class="footnote">A recent boot you did not plan can mean a crash, a power event or a provider maintenance restart.</p>';
 }
 
 function filterTables() {
@@ -350,9 +442,13 @@ function sample() {
   const now = new Date().toISOString();
   const okSrc = source => ({status: 'ok', source, collectedAt: now});
   return {
-    time: now, version: 'v1.0.0 (example)', timeZone: 'UTC (UTC+00:00)', host: 'production-web-01 · EXAMPLE', os: 'Ubuntu 24.04 LTS', kernel: '6.8.0-example', cpus: 4, cpu: 23.4, uptime: 1044540, load: '0.82 0.61 0.44',
+    time: now, version: 'v1.0.0 (example)', bootTime: new Date(Date.now() - 1044540000).toISOString(),
+    cpuInfo: {model: 'Intel(R) Xeon(R) Platinum 8375C', logical: 4, cores: 2, sockets: 1, currentMHz: 2900, maxMHz: 3500, freqSource: '/proc/cpuinfo'},
+    thermal: {cpu: {label: 'CPU package', kind: 'cpu', celsius: 54, critical: 100, high: 80, status: 'normal'}, readings: [{label: 'CPU package', kind: 'cpu', celsius: 54, critical: 100, high: 80, status: 'normal'}, {label: 'NVMe drive', kind: 'drive', celsius: 39, critical: 85, status: 'normal'}]},
+    location: {provider: 'Amazon Web Services (EC2)', region: 'ap-south-1', zone: 'ap-south-1a', method: 'cloud-metadata', detail: 'Reported by the instance metadata service.'},
+    packages: {manager: 'apt', updates: 12, security: 3, listsRefreshed: new Date(Date.now() - 86400000).toISOString(), lastChange: new Date(Date.now() - 9 * 86400000).toISOString()}, timeZone: 'UTC (UTC+00:00)', host: 'production-web-01 · EXAMPLE', os: 'Ubuntu 24.04 LTS', kernel: '6.8.0-example', cpus: 4, cpu: 23.4, uptime: 1044540, load: '0.82 0.61 0.44',
     memory: {total: 8589934592, available: 3489660928, swapTotal: 2147483648, swapFree: 2147483648},
-    disks: [{mount: '/', total: 107374182400, free: 12884901888, inodesTotal: 6553600, inodesFree: 5100000}, {mount: '/data', total: 214748364800, free: 150323855360, inodesTotal: 13107200, inodesFree: 13000000}],
+    disks: [{mount: '/', fsType: 'ext4', total: 107374182400, free: 12884901888, inodesTotal: 6553600, inodesFree: 5100000}, {mount: '/data', total: 214748364800, free: 150323855360, inodesTotal: 13107200, inodesFree: 13000000}],
     accounts: [{name: 'root', uid: '0', shell: '/bin/bash'}, {name: 'deploy', uid: '1000', shell: '/bin/bash'}, {name: 'ops', uid: '1001', shell: '/bin/bash'}],
     sessions: [
       {user: 'deploy', terminal: 'pts/0', loginTime: '2026-11-27 18:20', idle: 'Under 1 min', pid: '1842', source: '192.0.2.10', processesAvailable: true, processes: [{pid: '1842', user: 'deploy', state: 'S', elapsed: '01:10:12', command: 'bash'}, {pid: '2901', user: 'deploy', state: 'S', elapsed: '00:02:14', command: 'vim'}]},
@@ -366,11 +462,11 @@ function sample() {
     listening: [{port: 22, address: 'All interfaces', exposure: 'all', service: 'SSH'}, {port: 443, address: 'All interfaces', exposure: 'all', service: 'HTTPS'}, {port: 5432, address: '127.0.0.1', exposure: 'local', service: 'PostgreSQL'}],
     peersTotal: 3,
     peers: [{ip: '203.0.113.40', connections: 8, direction: 'inbound', localPorts: [443], remotePorts: [50810], services: ['Inbound: HTTPS']}, {ip: '192.0.2.10', connections: 3, direction: 'inbound', localPorts: [22], remotePorts: [52134], services: ['Inbound: SSH']}, {ip: '151.101.0.223', connections: 1, direction: 'outbound', localPorts: [41200], remotePorts: [443], services: ['Outbound: HTTPS']}],
-    network: [{name: 'eth0', received: 18436898611, sent: 7823451021, rxRate: 120400, txRate: 845000}, {name: 'lo', received: 14332512, sent: 14332512, rxRate: 0, txRate: 0}],
+    network: [{name: 'eth0', received: 18436898611, sent: 7823451021, rxRate: 120400, txRate: 845000, rxPackets: 21004512, txPackets: 18420331, rxErrors: 0, txErrors: 0, rxDropped: 12, txDropped: 0, state: 'up', speedMbps: 10000}, {name: 'lo', received: 14332512, sent: 14332512, rxRate: 0, txRate: 0, state: 'unknown', speedMbps: -1}],
     processes: [{pid: '1124', name: 'postgres', user: 'postgres', rss: 893386752}, {pid: '994', name: 'node', user: 'deploy', rss: 346030080}],
     processGroups: [{name: 'postgres', count: 7, rss: 1293386752}, {name: 'node', count: 1, rss: 346030080}, {name: 'nginx', count: 5, rss: 98234496}],
     probes: {dns: 'reachable', internet: 'reachable', dnsTarget: 'example.com', tcpTarget: '1.1.1.1:443', checkedAt: now},
-    sources: {system: okSrc('/proc'), disks: okSrc('/proc/mounts + statfs'), sessions: okSrc('who -u (utmp)'), ssh: okSrc('systemd journal'), web: okSrc('access.log'), services: okSrc('systemctl --failed'), connections: okSrc('/proc/net/tcp'), probes: okSrc('DNS example.com, TCP 1.1.1.1:443')},
+    sources: {system: okSrc('/proc'), disks: okSrc('/proc/mounts + statfs'), sessions: okSrc('who -u (utmp)'), ssh: okSrc('systemd journal'), web: okSrc('access.log'), services: okSrc('systemctl --failed'), connections: okSrc('/proc/net/tcp'), probes: okSrc('DNS example.com, TCP 1.1.1.1:443'), hardware: okSrc('/proc/cpuinfo'), thermal: okSrc('/sys/class/hwmon'), location: okSrc('Amazon Web Services (EC2) instance metadata'), packages: okSrc('apt-get -s upgrade')},
     notices: ['EXAMPLE DATA: all names, addresses and readings in this preview are illustrative.'],
   };
 }
