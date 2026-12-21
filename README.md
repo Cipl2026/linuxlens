@@ -138,7 +138,7 @@ The same options exist as flags (`linuxlens -help`).
 |---|---|---|---|
 | Overview, RAM & storage | CPU, load, memory, swap, disks (space and inodes), 1-hour history | `/proc`, `statfs` | Nothing special |
 | Users & logins: live | Who is signed in now and which programs run in their terminals | `who -u`, falling back to `loginctl` | Readable `/run/utmp` or systemd-logind |
-| Users & logins: history | SSH sign-ins over 24 hours: **successful**, **failed** (wrong password or key) and **rejected** (unknown users, scanners, connections closed before authentication) | systemd journal, falling back to `/var/log/auth.log` or `/var/log/secure` | `systemd-journal` group (set in the service) |
+| Users & logins: history | SSH sign-ins over 24 hours: **successful**, **failed** (wrong password or key) and **rejected** (unknown users, scanners, connections closed before authentication) | `sshd` journal, Tailscale SSH audit journal, falling back to `/var/log/auth.log` or `/var/log/secure` | `systemd-journal` group (set in the service) |
 | IPs & internet | Listening ports, current TCP connections (inbound/outbound), traffic rate, link state, speed, packet, error and drop counters per interface, DNS and internet checks | `/proc/net`, `/sys/class/net` | Nothing special |
 | IPs & internet: website | Requests, 4xx/5xx, bots and scripts, top client IPs and paths (query strings removed) | Nginx/Apache access logs, read incrementally | Readable logs (see below) |
 | Hardware & health | CPU temperature and other sensors, server location (administrator setting, cloud region, GeoClue estimate or opt-in IP estimate), processor model and frequency, load explained against the CPU count, OS update counts, last boot and uptime | `/sys/class/hwmon`, `/sys/class/thermal`, `/sys/class/dmi/id`, cloud metadata, GeoClue2 (D-Bus), `/proc/cpuinfo`, `/proc/stat`, apt/dnf | Nothing special (see below) |
@@ -153,7 +153,7 @@ The Security page is a quick checklist, not a full audit. It refreshes about eve
 | Check | Data source | Permission needed |
 |---|---|---|
 | SSH server options and `Match` block note | `/etc/ssh/sshd_config` and `Include` files | Read access to SSH config files; no root |
-| SSH failures/rejections by hour, IP and username; failed-then-successful IPs | systemd journal or `/var/log/auth.log` / `/var/log/secure`; `/etc/passwd` | Existing `systemd-journal` / `adm` service groups; standard passwd readability |
+| SSH failures/rejections by hour, IP and username; failed-then-successful IPs | `sshd` and Tailscale SSH systemd journals or `/var/log/auth.log` / `/var/log/secure`; `/etc/passwd` | Existing `systemd-journal` / `adm` service groups; standard passwd readability |
 | Host firewall and fail2ban state | `/etc/ufw/ufw.conf`, `systemctl is-active`, fail2ban journal | Read UFW config and systemd D-Bus/journal; no root |
 | Exposed databases, caches, Docker APIs and admin panels | Existing listening TCP sockets from `/proc/net` | Standard `/proc` access |
 | UID 0 accounts, system accounts with login shells, privileged group members, new accounts | `/etc/passwd`, `/etc/group`, `/var/lib/linuxlens/security-accounts.json` | Read account files and the systemd-managed `StateDirectory=linuxlens` for LinuxLens' small account snapshot |

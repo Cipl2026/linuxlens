@@ -7,6 +7,22 @@ import (
 	"time"
 )
 
+func TestParseTailscaleSSHJournal(t *testing.T) {
+	lines := []string{
+		`{"__REALTIME_TIMESTAMP":"1797858499000000","_PID":"1234","MESSAGE":"audit: SSH login: user=ubuntu uid=1000 from=100.126.30.8 ts_user=Cipl2026@github node=kumars-macbook-pro.tail48260a.ts.net."}`,
+		`{"__REALTIME_TIMESTAMP":"1797858499000000","_PID":"1234","MESSAGE":"ssh-session: access granted but not an audit event"}`,
+		`not json`,
+	}
+	got := parseTailscaleSSHJournal(lines)
+	if len(got) != 1 || !strings.Contains(got[0].Msg, "Accepted tailscale for ubuntu from 100.126.30.8") {
+		t.Fatalf("unexpected Tailscale SSH events: %+v", got)
+	}
+	activity := analyzeSSH(got, time.UnixMicro(1797858499000000))
+	if activity.Successful != 1 || len(activity.Events) != 1 || activity.Events[0].Method != "tailscale" {
+		t.Fatalf("Tailscale SSH login was not counted: %+v", activity)
+	}
+}
+
 func readFixture(t *testing.T, name string) []string {
 	t.Helper()
 	b, err := os.ReadFile("testdata/" + name)

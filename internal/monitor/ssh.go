@@ -37,6 +37,7 @@ var (
 	sshMaxAuth      = regexp.MustCompile(`maximum authentication attempts exceeded for (?:invalid user )?(\S*) from (\S+) port (\d+)`)
 	sshNegotiate    = regexp.MustCompile(`^Unable to negotiate with (\S+) port (\d+)`)
 	sshKey          = regexp.MustCompile(`ssh2:\s*([A-Za-z0-9_-]+)\s+(SHA256:[A-Za-z0-9+/=]+)`)
+	tailscaleSSHLogin = regexp.MustCompile(`audit: SSH login: user=(\S+) uid=\d+ from=(\S+) ts_user=(\S+)`)
 	syslogSSHD      = regexp.MustCompile(`\ssshd(?:-session)?\[(\d+)\]:\s(.*)$`)
 )
 
@@ -308,6 +309,35 @@ func journalSSH(ctx context.Context) (lines []string, limited bool, err error) {
 	return lines, limited, err
 }
 
+// journalTailscaleSSH reads successful Tailscale SSH audit events. Tailscale
+// SSH is served by tailscaled, so these logins do not appear in sshd logs.
+func journalTailscaleSSH(ctx context.Context) ([]string, error) {
+	cmd := exec.CommandContext(ctx, "journalctl", "-u", "tailscaled.service", "--since=24 hours ago", "--no-pager", "-o", "json", "-n", strconv.Itoa(sshJournalLimit), "--output-fields=__REALTIME_TIMESTAMP,_PID,SYSLOG_PID,MESSAGE")
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "SYSTEMD_PAGER=")
+	out, err := cmd.Output()
+	if err != nil { return nil, err }
+	text := strings.TrimSpace(string(out))
+	if text == "" { return []string{}, nil }
+	return strings.Split(text, "\n"), nil
+}
+
+func parseTailscaleSSHJournal(lines []string) []sshLine {
+	out := []sshLine{}
+	for _, line := range lines {
+		var entry journalEntry
+		if json.Unmarshal([]byte(line), &entry) != nil { continue }
+		usec, err := strconv.ParseInt(entry.Realtime, 10, 64)
+		if err != nil { continue }
+		msg := ""
+		if json.Unmarshal(entry.Message, &msg) != nil { continue }
+		m := tailscaleSSHLogin.FindStringSubmatch(msg)
+		if len(m) != 4 || net.ParseIP(m[2]) == nil { continue }
+		accepted := fmt.Sprintf("Accepted tailscale for %s from %s port 0", m[1], m[2])
+		out = append(out, sshLine{When: time.UnixMicro(usec), PID: "tailscale-"+entry.PID, Msg: accepted})
+	}
+	return out
+}
+
 func collectSSH(ctx context.Context, now time.Time) (SSHActivity, Source) {
 	journalLines, journalLimited, journalErr := journalSSH(ctx)
 	var parsed []sshLine
@@ -317,6 +347,9 @@ func collectSSH(ctx context.Context, now time.Time) (SSHActivity, Source) {
 		parsed = parseJournalJSON(journalLines)
 		truncated = len(journalLines) >= sshJournalLimit
 	}
+	tailscaleLines, tailscaleErr := journalTailscaleSSH(ctx)
+	tailscaleEvents := []sshLine{}
+	if tailscaleErr == nil { tailscaleEvents = parseTailscaleSSHJournal(tailscaleLines); parsed = append(parsed, tailscaleEvents...); if len(tailscaleLines) >= sshJournalLimit { truncated = true } }
 	if journalErr != nil || len(parsed) == 0 {
 		fileLines, files, fileErr := readSyslogFiles([]string{"/var/log/auth.log*", "/var/log/secure*"}, 64<<20)
 		if fileErr == nil {
@@ -324,13 +357,16 @@ func collectSSH(ctx context.Context, now time.Time) (SSHActivity, Source) {
 				parsed, source = fromFiles, strings.Join(files, ", ")
 				truncated = false
 			}
-		} else if journalErr != nil {
+		} else if journalErr != nil && tailscaleErr != nil {
 			return SSHActivity{WindowHours: 24, ByIP: []SSHIP{}, Recent: []SSHEvent{}}, unavailable("systemd journal / auth.log",
 				"LinuxLens could not read sshd messages from the system journal or /var/log/auth.log (or /var/log/secure).",
 				"The service needs the systemd-journal group (set in linuxlens.service). Check: sudo journalctl -u linuxlens -n 50", now)
 		}
 	}
 	result := analyzeSSH(parsed, now)
+	if len(tailscaleEvents) > 0 {
+		if source == "systemd journal" { source = "systemd journal (sshd + Tailscale SSH)" } else { source += " + Tailscale SSH journal" }
+	}
 	result.Available, result.Source, result.Truncated = true, source, truncated
 	src := ok(source, now)
 	if journalLimited && source == "systemd journal" {
