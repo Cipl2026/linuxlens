@@ -204,6 +204,11 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		writeJSON(w, list)
 	})
 	mux.HandleFunc("/api/health", s.health)
+	mux.HandleFunc("/api/alert-test", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost { w.Header().Set("Allow", "POST"); http.Error(w, "Method not allowed", http.StatusMethodNotAllowed); return }
+		s.collector.TestSoundAlert()
+		writeJSON(w, map[string]string{"status": "started"})
+	})
 	mux.Handle("/", http.FileServer(http.FS(s.assets)))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -221,7 +226,8 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		loginPost := r.URL.Path == "/login" && r.Method == http.MethodPost
 		logoutPost := r.URL.Path == "/logout" && r.Method == http.MethodPost
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && !loginPost && !logoutPost {
+		alertPost := r.URL.Path == "/api/alert-test" && r.Method == http.MethodPost
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !loginPost && !logoutPost && !alertPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}

@@ -132,6 +132,9 @@ func (c *Collector) soundAlert() {
 	}()
 }
 
+// TestSoundAlert requests the same five-beep sequence used by health alerts.
+func (c *Collector) TestSoundAlert() { c.soundAlert() }
+
 // NewCollector returns a Collector using cfg (zero values get defaults).
 func NewCollector(cfg Config) *Collector {
 	cfg = cfg.withDefaults()

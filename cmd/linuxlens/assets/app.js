@@ -314,24 +314,12 @@ function render(s) {
   filterTables();
 }
 
-function beepFiveTimes() {
+async function beepFiveTimes() {
   if (!alertSoundEnabled) return;
-  const AudioContext = window.AudioContext || window.webkitAudioContext;
-  if (!AudioContext) return;
-  alertAudio ||= new AudioContext();
-  const ctx = alertAudio;
-  if (ctx.state === 'suspended') ctx.resume();
-  const start = ctx.currentTime;
-  for (let i = 0; i < 5; i++) {
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine'; osc.frequency.value = 880;
-    gain.gain.setValueAtTime(0.0001, start + i * 0.28);
-    gain.gain.exponentialRampToValueAtTime(0.18, start + i * 0.28 + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.0001, start + i * 0.28 + 0.18);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(start + i * 0.28); osc.stop(start + i * 0.28 + 0.2);
-  }
+  try {
+    const res = await fetch('/api/alert-test', {method: 'POST'});
+    if (!res.ok) throw Error(`HTTP ${res.status}`);
+  } catch (e) { $('error').hidden = false; $('error').textContent = `Server sound test failed (${e.message}).`; }
 }
 
 function renderAlerts(s, supported, probes) {
