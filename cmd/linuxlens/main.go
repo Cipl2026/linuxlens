@@ -100,6 +100,7 @@ func main() {
 	requestRate := flag.Float64("request-rate", envFloat("LINUXLENS_REQUEST_RATE", 20), "per-IP request rate in requests/second")
 	requestBurst := flag.Int("request-burst", envInt("LINUXLENS_REQUEST_BURST", 40), "per-IP request burst")
 	maxConcurrent := flag.Int("max-concurrent", envInt("LINUXLENS_MAX_CONCURRENT", 256), "maximum concurrent HTTP requests")
+	soundAlerts := flag.Bool("sound-alerts", envBool("LINUXLENS_SOUND_ALERTS", true), "play five beeps on the server speaker when internet or power fails (env LINUXLENS_SOUND_ALERTS; enabled by default)")
 	flag.Parse()
 
 	if *showVersion {
@@ -191,6 +192,7 @@ func main() {
 		GeoClue:           *geoclue,
 		IPGeolocation:     *ipGeo,
 		LocationPrecision: *precision,
+		SoundAlerts:      *soundAlerts,
 	})
 	collector.StartBackground(ctx)
 	sub, err := fs.Sub(assets, "assets")

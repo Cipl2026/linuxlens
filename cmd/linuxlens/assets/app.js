@@ -337,7 +337,10 @@ function beepFiveTimes() {
 function renderAlerts(s, supported, probes) {
   const internet = probes.internet || 'unknown';
   const powers = Array.isArray(s.powerSources) ? s.powerSources : [];
-  const powerOffline = powers.length > 0 && powers.some(x => x.hasOnline && !x.online);
+  // A machine can expose several connectors (for example AC plus an unused
+  // USB-C input). The power source is healthy when at least one mains/UPS
+  // input is online; an unused connector being offline is not an outage.
+  const powerOffline = powers.length > 0 && powers.every(x => x.hasOnline && !x.online);
   const internetDown = internet === 'unreachable';
   if (alertPrevious.internet === 'reachable' && internetDown) beepFiveTimes();
   if (alertPrevious.power === true && powers.length && powerOffline) beepFiveTimes();

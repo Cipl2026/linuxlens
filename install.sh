@@ -386,7 +386,7 @@ install -o root -g linuxlens -m 0640 "$TMP_DIR/installed.sha256" "$CONFIG_DIR/in
 
 # Write the unit embedded in the binary, keeping only groups that exist here.
 GROUPS_FOUND=()
-for g in systemd-journal adm; do
+for g in systemd-journal adm audio; do
   getent group "$g" >/dev/null 2>&1 && GROUPS_FOUND+=("$g")
 done
 "$INSTALL_PATH" -print-unit >"$TMP_DIR/unit"

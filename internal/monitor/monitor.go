@@ -3,6 +3,7 @@ package monitor
 
 import (
 	"context"
+	"os/exec"
 	"os"
 	"os/exec"
 	"runtime"
@@ -51,6 +52,7 @@ type Config struct {
 	// SlowInterval is how often location and package checks repeat.
 	SlowInterval time.Duration
 	SecurityInterval time.Duration
+	SoundAlerts      bool
 }
 
 func (c Config) withDefaults() Config {
@@ -114,6 +116,20 @@ type Collector struct {
 	security Security
 	securitySource Source
 	securityAt time.Time
+	lastInternet string
+	lastPowerOnline *bool
+}
+
+func (c *Collector) soundAlert() {
+	if !c.cfg.SoundAlerts { return }
+	go func() {
+		for i := 0; i < 5; i++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			_ = exec.CommandContext(ctx, "speaker-test", "-D", "plughw:0,0", "-c", "2", "-t", "sine", "-f", "880", "-l", "1").Run()
+			cancel()
+			time.Sleep(200 * time.Millisecond)
+		}
+	}()
 }
 
 // NewCollector returns a Collector using cfg (zero values get defaults).
@@ -230,6 +246,15 @@ func (c *Collector) Collect(ctx context.Context, force bool) Snapshot {
 
 	c.collectSystem(&s)
 	s.PowerSources, s.Sources["power"] = collectPowerSources(c.root, now)
+	if c.cfg.SoundAlerts {
+		if c.lastInternet == "reachable" && s.Internet == "unreachable" { c.soundAlert() }
+		c.lastInternet = s.Internet
+		if len(s.PowerSources) > 0 {
+			online := false; for _, p := range s.PowerSources { if p.Online { online = true; break } }
+			if c.lastPowerOnline != nil && *c.lastPowerOnline && !online { c.soundAlert() }
+			c.lastPowerOnline = &online
+		}
+	}
 	s.CPUInfo, s.Sources["hardware"] = collectCPUInfo(c.root, s.CPUs, now)
 	s.Thermal, s.Sources["thermal"] = collectThermal(c.root, now)
 	c.slowMu.Lock()
