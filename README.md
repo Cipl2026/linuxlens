@@ -71,21 +71,34 @@ During first-time setup, choose **1** for an SSH tunnel, or **3** and enter the 
 
 ## Access and security
 
-LinuxLens has **no sign-in page**. Anyone who can load it sees usernames, source IPs, SSH key fingerprints, open ports, process names and software versions, which is useful information for an attacker. Decide who can reach it:
+Anyone who can load LinuxLens can see usernames, source IPs, SSH key fingerprints, open ports, process names and software versions. Use a private tunnel/network, an IP allow list, or the optional built-in sign-in:
 
 | Option | Setting | Notes |
 |---|---|---|
 | **SSH tunnel (most private)** | `LINUXLENS_LISTEN=127.0.0.1:9070` | Nothing is exposed. From your computer: `ssh -L 9070:127.0.0.1:9070 you@server`, then open `http://localhost:9070`. |
 | **Private network** (Tailscale, WireGuard, VPC) | `LINUXLENS_LISTEN=100.x.y.z:9070` | Only reachable on that address. |
 | **Public IP, your addresses only** | `LINUXLENS_LISTEN=0.0.0.0:9070` and `LINUXLENS_ALLOW=203.0.113.5` | LinuxLens refuses every other client. Also restrict TCP 9070 in your cloud firewall. |
+| **Sign-in** | `LINUXLENS_AUTH_USER` and `LINUXLENS_AUTH_PASSWORD_HASH` | Protects page and API routes with an in-memory session. Generate a bcrypt hash using `linuxlens -hash-password`; never put a plaintext password in the env file. |
 
 Built-in protections:
 
-- **IP allowlist** (`LINUXLENS_ALLOW`): requests from other addresses get `403`. Loopback is always allowed so SSH tunnels work. Behind a reverse proxy, every request comes from the proxy, so restrict access at the proxy instead.
+- **IP allowlist** (`LINUXLENS_ALLOW`): requests from other addresses get `403`. Loopback is allowed by default so SSH tunnels work; `LINUXLENS_ALLOW_LOOPBACK=false` disables that exemption. A trusted reverse proxy can be configured with `LINUXLENS_TRUSTED_PROXIES`; forwarded headers from any other peer are ignored.
 - **Host-name check**: requests must use an IP address, `localhost`, the server's hostname or a name in `LINUXLENS_ALLOWED_HOSTS`. This blocks DNS-rebinding attacks, where a website you visit tries to read a dashboard on your private network.
 - **No firewall changes by default.** The installer prints the exact UFW or firewalld command instead. `--open-firewall` adds rules **only** for the `--allow` addresses, never for "anywhere". Older installers ran `ufw allow 9070/tcp`; the installer warns if that rule still exists (`sudo ufw delete allow 9070/tcp` removes it).
 - **Forced refresh is rate-limited** (one full re-read per 15 seconds), so visitors cannot make the server re-scan logs continuously.
-- The dashboard is plain HTTP. Over the internet, prefer an SSH tunnel or VPN. If you put it behind a TLS reverse proxy, bind LinuxLens to `127.0.0.1` and add any sign-in at the proxy.
+- A non-loopback listener with no allow list or built-in sign-in is refused by default. `LINUXLENS_INSECURE_PUBLIC=true` explicitly opts into that unsafe configuration. The installer uses a loopback-only default for a non-interactive new install and prints the SSH tunnel command.
+- Built-in TLS is enabled when both `LINUXLENS_TLS_CERT` and `LINUXLENS_TLS_KEY` are set. The `linuxlens` user must be able to read both files. A narrow systemd drop-in can provide root-readable certbot files as service credentials:
+
+  ```ini
+  [Service]
+  LoadCredential=linuxlens.crt:/etc/letsencrypt/live/monitor/fullchain.pem
+  LoadCredential=linuxlens.key:/etc/letsencrypt/live/monitor/privkey.pem
+  Environment=LINUXLENS_TLS_CERT=%d/linuxlens.crt
+  Environment=LINUXLENS_TLS_KEY=%d/linuxlens.key
+  ```
+
+  Or use `ReadOnlyPaths=/etc/letsencrypt/live/monitor /etc/letsencrypt/archive/monitor` and grant the service user read access. LinuxLens reloads certificate files on new TLS handshakes, including after certbot replaces them.
+- Sessions are memory-only and expire after 12 hours idle by default. `LINUXLENS_API_TOKEN` is an optional bearer credential for API scripts. `LINUXLENS_VISITOR_LOG=false` disables the in-memory page-visit list. `LINUXLENS_REQUEST_RATE`, `LINUXLENS_REQUEST_BURST` and `LINUXLENS_MAX_CONCURRENT` set request caps.
 - Optional extra layer, enforced by systemd: `sudo systemctl edit linuxlens` and add `IPAddressDeny=any` plus `IPAddressAllow=localhost 203.0.113.5`. This also blocks the outbound internet checks unless you allow their targets or set `LINUXLENS_PROBES=false`, and the cloud location lookup unless you add `169.254.169.254` (Alibaba Cloud: `100.100.100.200`) to `IPAddressAllow`. If you enable IP geolocation, allow ipinfo.io's addresses too or leave it off.
 
 ## Settings
@@ -97,6 +110,16 @@ Settings live in `/etc/linuxlens/linuxlens.env` and survive upgrades. After edit
 | `LINUXLENS_LISTEN` | `127.0.0.1:9070` | Address and port to listen on. |
 | `LINUXLENS_ALLOW` | empty (any client) | Comma-separated client IPs/CIDRs allowed. |
 | `LINUXLENS_ALLOWED_HOSTS` | empty | Extra host names for the address bar, e.g. `monitor.example.com`, `*.tailnet.ts.net`. |
+| `LINUXLENS_AUTH_USER` / `LINUXLENS_AUTH_PASSWORD_HASH` | empty | Optional sign-in username and bcrypt hash. Set both; make the hash with `linuxlens -hash-password`. |
+| `LINUXLENS_SESSION_TTL` | `12h` | Idle session lifetime. |
+| `LINUXLENS_API_TOKEN` | empty | Optional bearer token for API clients. |
+| `LINUXLENS_INSECURE_PUBLIC` | `false` | Explicitly permit a remote listener with no sign-in or IP allow list. Unsafe. |
+| `LINUXLENS_TRUSTED_PROXIES` | empty | Proxy addresses/CIDRs allowed to supply X-Forwarded-For / X-Real-IP. |
+| `LINUXLENS_ALLOW_LOOPBACK` | `true` | Keep local requests exempt from a configured IP allow list. |
+| `LINUXLENS_VISITOR_LOG` | `false` | Store a bounded list of page visits in memory. |
+| `LINUXLENS_REQUEST_RATE` / `LINUXLENS_REQUEST_BURST` | `20` / `40` | Per-IP token-bucket limit. |
+| `LINUXLENS_MAX_CONCURRENT` | `256` | Maximum concurrent HTTP requests. |
+| `LINUXLENS_TLS_CERT` / `LINUXLENS_TLS_KEY` | empty | Enable direct HTTPS when both PEM paths are set. |
 | `LINUXLENS_WEB_LOGS` | standard Nginx/Apache paths | Comma-separated access-log globs. |
 | `LINUXLENS_PROBES` | `true` | DNS and internet checks, once a minute. |
 | `LINUXLENS_DNS_PROBE` / `LINUXLENS_TCP_PROBE` | `example.com` / `1.1.1.1:443` | Targets of those checks. |
@@ -122,6 +145,25 @@ The same options exist as flags (`linuxlens -help`).
 | Apps & services | Failed systemd units with a priority; programs grouped by name with total memory | `systemctl --failed` (falls back to the systemd journal), `/proc` | systemd |
 
 Each section shows its source and when it was read. When something is unavailable, the page says why and what to check, and **Overview → Reading notes** lists the status of every source.
+
+## Security checks
+
+The Security page is a quick checklist, not a full audit. It refreshes about every 10 minutes. LinuxLens runs as its unprivileged service user; it never reads `/etc/shadow`, changes settings or asks for root. A source that cannot be read is marked unavailable or partial with a hint.
+
+| Check | Data source | Permission needed |
+|---|---|---|
+| SSH server options and `Match` block note | `/etc/ssh/sshd_config` and `Include` files | Read access to SSH config files; no root |
+| SSH failures/rejections by hour, IP and username; failed-then-successful IPs | systemd journal or `/var/log/auth.log` / `/var/log/secure`; `/etc/passwd` | Existing `systemd-journal` / `adm` service groups; standard passwd readability |
+| Host firewall and fail2ban state | `/etc/ufw/ufw.conf`, `systemctl is-active`, fail2ban journal | Read UFW config and systemd D-Bus/journal; no root |
+| Exposed databases, caches, Docker APIs and admin panels | Existing listening TCP sockets from `/proc/net` | Standard `/proc` access |
+| UID 0 accounts, system accounts with login shells, privileged group members, new accounts | `/etc/passwd`, `/etc/group`, `/var/lib/linuxlens/security-accounts.json` | Read account files and the systemd-managed `StateDirectory=linuxlens` for LinuxLens' small account snapshot |
+| sudo/su totals and failed privilege attempts | systemd journal (`_COMM=sudo`, `_COMM=su`) | `systemd-journal` group; command lines are not shown |
+| Security updates, reboot requirement and automatic updater units | Existing package update reading, `/var/run/reboot-required*`, systemd | Package-manager data already available to LinuxLens; standard file/D-Bus reads |
+| Kernel hardening and time synchronization | `/proc/sys/*`, `timedatectl`, systemd unit state | Standard `/proc` and systemd D-Bus reads |
+| Web scanner, traversal, SQL injection and XSS patterns; 4xx-heavy clients | Nginx/Apache access logs | Read access to configured logs (commonly `adm`); full query strings are discarded |
+| LinuxLens binary checksum and settings-file mode | `/proc/self/exe`, `/etc/linuxlens/installed.sha256`, `/etc/linuxlens/linuxlens.env` | Service can read its binary/hash and env file; installer sets env to `root:linuxlens 0640` |
+
+Accounts are compared with a small state file under systemd's `StateDirectory=linuxlens`. If systemd/journal or a config file denies access, LinuxLens reports that check as unavailable; it does not elevate privileges.
 
 Things LinuxLens deliberately does not claim: an IP address does not identify a person or device; a TCP connection is not a website visit; browser and device are guesses from the User-Agent; bot detection is approximate; the commands people typed and files they opened are not recorded.
 

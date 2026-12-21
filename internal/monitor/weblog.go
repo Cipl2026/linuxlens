@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,6 +33,7 @@ type accessRecord struct {
 	Path   string
 	Status int
 	UA     string
+	Probe  []string
 }
 
 func parseAccessLine(line string) (accessRecord, bool) {
@@ -44,7 +46,22 @@ func parseAccessLine(line string) (accessRecord, bool) {
 		return accessRecord{}, false
 	}
 	status, _ := strconv.Atoi(m[4])
-	return accessRecord{IP: m[1], When: when, Path: requestPath(m[3]), Status: status, UA: m[5]}, true
+	return accessRecord{IP: m[1], When: when, Path: requestPath(m[3]), Status: status, UA: m[5], Probe: probeSignals(m[3])}, true
+}
+
+func probeSignals(request string) []string {
+	fields := strings.Fields(request)
+	if len(fields) < 2 { return nil }
+	target, err := url.QueryUnescape(fields[1]); if err != nil { target = fields[1] }
+	low := strings.ToLower(target)
+	signals := []string{}
+	for _, p := range []string{"/.env", "/.git/", "/wp-login.php", "/xmlrpc.php", "/phpmyadmin", "/cgi-bin/"} {
+		if strings.Contains(low, p) { signals = append(signals, "scanner path"); break }
+	}
+	if strings.Contains(low, "../") || strings.Contains(low, "%2e%2e") || strings.Contains(low, "%2f") && strings.Contains(low, "..") { signals = append(signals, "path traversal") }
+	if strings.Contains(low, "union select") || strings.Contains(low, "' or ") || strings.Contains(low, "%27%20or") || strings.Contains(low, "sleep(") || strings.Contains(low, "information_schema") { signals = append(signals, "SQL injection pattern") }
+	if strings.Contains(low, "<script") || strings.Contains(low, "%3cscript") || strings.Contains(low, "javascript:") || strings.Contains(low, "onerror=") { signals = append(signals, "XSS pattern") }
+	return signals
 }
 
 // requestPath keeps only the path of the request line: no method, query string or protocol.
@@ -73,7 +90,10 @@ type webBucket struct {
 	total, e4, e5, automated int
 	ips                      map[string]*webIPAgg
 	paths                    map[string]int
+	probes                   map[string]*webProbeAgg
 }
+
+type webProbeAgg struct { requests, errors int; signals map[string]bool }
 
 // webTracker reads access logs incrementally: it remembers how far it has
 // read each file (by inode, so rotation is handled) and keeps per-minute
@@ -257,7 +277,7 @@ func (w *webTracker) add(rec accessRecord) {
 	minute := rec.When.Unix() / 60
 	b := w.buckets[minute]
 	if b == nil {
-		b = &webBucket{ips: map[string]*webIPAgg{}, paths: map[string]int{}}
+		b = &webBucket{ips: map[string]*webIPAgg{}, paths: map[string]int{}, probes: map[string]*webProbeAgg{}}
 		w.buckets[minute] = b
 	}
 	automated := rec.UA != "" && IsAutomated(rec.UA) // empty: log format has no User-Agent field
@@ -295,10 +315,17 @@ func (w *webTracker) add(rec accessRecord) {
 		pathKey = otherPathLabel
 	}
 	b.paths[pathKey]++
+	if len(rec.Probe) > 0 {
+		p := b.probes[rec.IP]
+		if p == nil { p = &webProbeAgg{signals: map[string]bool{}}; b.probes[rec.IP] = p }
+		p.requests++
+		if rec.Status >= 400 && rec.Status < 500 { p.errors++ }
+		for _, signal := range rec.Probe { p.signals[signal] = true }
+	}
 }
 
 func (w *webTracker) summary(now time.Time) (WebActivity, Source) {
-	result := WebActivity{WindowHours: 24, ByIP: []WebIP{}, TopPaths: []PathCount{}, Sources: append([]string{}, w.sources...)}
+	result := WebActivity{WindowHours: 24, ByIP: []WebIP{}, TopPaths: []PathCount{}, Sources: append([]string{}, w.sources...), Probing: []WebProbe{}}
 	switch {
 	case !w.found:
 		return result, unavailable("access logs", "No Nginx or Apache access log was found in the configured locations.",
@@ -310,6 +337,7 @@ func (w *webTracker) summary(now time.Time) (WebActivity, Source) {
 	cutoff := now.Add(-24 * time.Hour)
 	ips := map[string]*webIPAgg{}
 	paths := map[string]int{}
+	probes := map[string]*webProbeAgg{}
 	for minute, b := range w.buckets {
 		if time.Unix(minute*60, 0).Before(cutoff) {
 			continue
@@ -335,7 +363,20 @@ func (w *webTracker) summary(now time.Time) (WebActivity, Source) {
 		for p, n := range b.paths {
 			paths[p] += n
 		}
+		for ip, v := range b.probes {
+			t := probes[ip]
+			if t == nil { t = &webProbeAgg{signals: map[string]bool{}}; probes[ip] = t }
+			t.requests += v.requests; t.errors += v.errors
+			for signal := range v.signals { t.signals[signal] = true }
+		}
 	}
+	for ip, p := range probes {
+		item := WebProbe{IP: ip, Requests: p.requests, ClientErrors: p.errors}
+		for signal := range p.signals { item.Signals = append(item.Signals, signal) }
+		sort.Strings(item.Signals); result.Probing = append(result.Probing, item)
+	}
+	sort.Slice(result.Probing, func(i, j int) bool { if result.Probing[i].Requests != result.Probing[j].Requests { return result.Probing[i].Requests > result.Probing[j].Requests }; return result.Probing[i].IP < result.Probing[j].IP })
+	if len(result.Probing) > 50 { result.Probing = result.Probing[:50] }
 	for ip, a := range ips {
 		item := WebIP{IP: ip, Requests: a.requests, Errors4xx: a.e4, Errors5xx: a.e5, Automated: a.automated, Browser: "Not in access log", Device: "Not in access log"}
 		best, most := "", 0

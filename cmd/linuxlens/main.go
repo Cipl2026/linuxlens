@@ -7,7 +7,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"crypto/tls"
 	"io/fs"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -17,6 +19,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/term"
 
 	"linuxlens/deploy"
 	"linuxlens/internal/monitor"
@@ -43,10 +48,25 @@ func envBool(key string, fallback bool) bool {
 	}
 	b, err := strconv.ParseBool(strings.TrimSpace(v))
 	if err != nil {
-		log.Printf("ignoring %s=%q: not true/false", key, v)
-		return fallback
+		log.Fatalf("invalid %s=%q: expected true or false", key, v)
 	}
 	return b
+}
+
+func envFloat(key string, fallback float64) float64 {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" { return fallback }
+	n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil { log.Fatalf("invalid %s=%q: expected a number", key, v) }
+	return n
+}
+
+func envInt(key string, fallback int) int {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" { return fallback }
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil { log.Fatalf("invalid %s=%q: expected an integer", key, v) }
+	return n
 }
 
 func main() {
@@ -66,6 +86,20 @@ func main() {
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	printUnit := flag.Bool("print-unit", false, "print the systemd unit file and exit")
 	check := flag.Bool("check", false, "validate the settings and exit")
+	insecurePublic := flag.Bool("insecure-public", envBool("LINUXLENS_INSECURE_PUBLIC", false), "allow a non-loopback listener with no allow list and no sign-in (unsafe)")
+	authUser := flag.String("auth-user", env("LINUXLENS_AUTH_USER", ""), "dashboard sign-in username (env LINUXLENS_AUTH_USER)")
+	authHash := flag.String("auth-password-hash", env("LINUXLENS_AUTH_PASSWORD_HASH", ""), "bcrypt password hash (env LINUXLENS_AUTH_PASSWORD_HASH)")
+	apiToken := flag.String("api-token", env("LINUXLENS_API_TOKEN", ""), "optional bearer token for API clients (env LINUXLENS_API_TOKEN)")
+	sessionTTL := flag.String("session-ttl", env("LINUXLENS_SESSION_TTL", "12h"), "idle session lifetime (env LINUXLENS_SESSION_TTL)")
+	hashPassword := flag.Bool("hash-password", false, "read a password from stdin and print its bcrypt hash")
+	tlsCert := flag.String("tls-cert", env("LINUXLENS_TLS_CERT", ""), "TLS certificate PEM path (env LINUXLENS_TLS_CERT)")
+	tlsKey := flag.String("tls-key", env("LINUXLENS_TLS_KEY", ""), "TLS private key PEM path (env LINUXLENS_TLS_KEY)")
+	trustedProxies := flag.String("trusted-proxies", env("LINUXLENS_TRUSTED_PROXIES", ""), "trusted reverse proxy IPs/CIDRs (env LINUXLENS_TRUSTED_PROXIES)")
+	allowLoopback := flag.Bool("allow-loopback", envBool("LINUXLENS_ALLOW_LOOPBACK", true), "always allow loopback clients when an allow list is set")
+	visitorLog := flag.Bool("visitor-log", envBool("LINUXLENS_VISITOR_LOG", false), "record dashboard page visits in memory")
+	requestRate := flag.Float64("request-rate", envFloat("LINUXLENS_REQUEST_RATE", 20), "per-IP request rate in requests/second")
+	requestBurst := flag.Int("request-burst", envInt("LINUXLENS_REQUEST_BURST", 40), "per-IP request burst")
+	maxConcurrent := flag.Int("max-concurrent", envInt("LINUXLENS_MAX_CONCURRENT", 256), "maximum concurrent HTTP requests")
 	flag.Parse()
 
 	if *showVersion {
@@ -76,12 +110,48 @@ func main() {
 		fmt.Print(deploy.Unit)
 		return
 	}
+	if *hashPassword {
+		if err := printPasswordHash(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if _, _, err := net.SplitHostPort(*listen); err != nil {
 		log.Fatalf("invalid -listen %q: %v", *listen, err)
 	}
 	allowNets, err := server.ParseCIDRs(*allow)
 	if err != nil {
 		log.Fatal(err)
+	}
+	proxyNets, err := server.ParseCIDRs(*trustedProxies)
+	if err != nil { log.Fatalf("LINUXLENS_TRUSTED_PROXIES: %v", err) }
+	authConfigured := *authUser != "" && *authHash != ""
+	if (*authUser == "") != (*authHash == "") {
+		log.Fatal("LINUXLENS_AUTH_USER and LINUXLENS_AUTH_PASSWORD_HASH must be set together")
+	}
+	if *authHash != "" {
+		cost, err := bcrypt.Cost([]byte(*authHash)); if err != nil || cost > 16 {
+			log.Fatal("invalid LINUXLENS_AUTH_PASSWORD_HASH: expected a bcrypt hash")
+		}
+	}
+	ttl, err := time.ParseDuration(*sessionTTL)
+	if err != nil || ttl <= 0 {
+		log.Fatal("LINUXLENS_SESSION_TTL must be a positive duration such as 12h")
+	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		log.Fatal("LINUXLENS_TLS_CERT and LINUXLENS_TLS_KEY must be set together")
+	}
+	if *requestRate <= 0 || *requestBurst < 1 || *maxConcurrent < 1 { log.Fatal("request rate, burst and max concurrent values must be positive") }
+	if *tlsCert != "" {
+		if _, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey); err != nil {
+			log.Fatalf("invalid TLS certificate/key: %v", err)
+		}
+	}
+	if err := validateExposure(*listen, len(allowNets) > 0, authConfigured, *insecurePublic); err != nil {
+		log.Fatal(err)
+	}
+	if isNonLoopbackListen(*listen) && !authConfigured {
+		log.Printf("WARNING: LinuxLens is reachable beyond loopback without an access allow list or sign-in")
 	}
 	if _, _, err := net.SplitHostPort(*tcpProbe); err != nil {
 		log.Fatalf("invalid -tcp-probe %q: %v", *tcpProbe, err)
@@ -127,7 +197,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	srv := server.New(collector, sub, server.Options{Version: version, Allow: allowNets, AllowedHosts: server.SplitList(*allowedHosts)})
+	srv := server.New(collector, sub, server.Options{Version: version, Allow: allowNets, AllowedHosts: server.SplitList(*allowedHosts), AuthUser: *authUser, AuthPasswordHash: *authHash, APIToken: *apiToken, SessionTTL: ttl, TrustedProxies: proxyNets, DisableLoopback: !*allowLoopback, VisitorLog: *visitorLog, RequestRate: *requestRate, RequestBurst: *requestBurst, MaxConcurrent: *maxConcurrent})
 	go srv.Run(ctx)
 
 	httpServer := &http.Server{
@@ -151,7 +221,50 @@ func main() {
 		access = "clients in " + *allow + " (and loopback)"
 	}
 	log.Printf("LinuxLens %s listening on http://%s for %s", version, *listen, access)
-	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+	var serveErr error
+	if *tlsCert != "" {
+		httpServer.TLSConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256},
+			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+				cert, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey)
+				if err != nil { return nil, err }
+				return &cert, nil
+			},
+		}
+		serveErr = httpServer.ListenAndServeTLS("", "")
+	} else {
+		serveErr = httpServer.ListenAndServe()
 	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		log.Fatal(serveErr)
+	}
+}
+
+func printPasswordHash() error {
+	var password []byte
+	var err error
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprint(os.Stderr, "Password: ")
+		password, err = term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+	} else {
+		password, err = io.ReadAll(io.LimitReader(os.Stdin, 74))
+		password = []byte(strings.TrimRight(string(password), "\r\n"))
+	}
+	if err != nil {
+		return err
+	}
+	if len(password) == 0 || len(password) > 72 {
+		return fmt.Errorf("password must be 1 to 72 bytes")
+	}
+	hash, err := bcrypt.GenerateFromPassword(password, bcrypt.DefaultCost)
+	for i := range password {
+		password[i] = 0
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(hash))
+	return nil
 }

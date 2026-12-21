@@ -1,0 +1,8 @@
+[linuxlens-auth]
+enabled = true
+filter = linuxlens-auth
+backend = systemd
+journalmatch = _SYSTEMD_UNIT=linuxlens.service
+maxretry = 5
+findtime = 15m
+bantime = 15m

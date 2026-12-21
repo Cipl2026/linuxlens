@@ -121,3 +121,22 @@ func TestClientDetailsAndAutomation(t *testing.T) {
 		t.Error("Safari flagged as automated")
 	}
 }
+
+func TestProbeSignals(t *testing.T) {
+	cases := []struct{ request, want string }{
+		{`GET /.env HTTP/1.1`, "scanner path"},
+		{`GET /a/../etc/passwd HTTP/1.1`, "path traversal"},
+		{`GET /search?q=%3Cscript%3E HTTP/1.1`, "XSS pattern"},
+		{`GET /?id=1%20UNION%20SELECT%20x HTTP/1.1`, "SQL injection pattern"},
+		{`GET /normal HTTP/1.1`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.request, func(t *testing.T) {
+			got := probeSignals(tc.request)
+			found := false
+			for _, signal := range got { if signal == tc.want { found = true } }
+			if tc.want == "" && len(got) == 0 { return }
+			if !found { t.Fatalf("signals %v do not include %q", got, tc.want) }
+		})
+	}
+}

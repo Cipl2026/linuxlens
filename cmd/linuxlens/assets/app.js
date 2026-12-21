@@ -61,6 +61,7 @@ const pages = {
   resources: ['RAM & storage', 'How much capacity is available?', 'CPU activity, available memory, and disk space, explained simply.'],
   hardware: ['Hardware & health', 'What is this machine, and is it healthy?', 'Temperature, location, processor, load, updates, and uptime.'],
   services: ['Apps & services', 'Which applications need attention?', 'Failed services and the programs using the most memory.'],
+  security: ['Security', 'What should you review?', 'A read-only checklist of common server security settings and activity.'],
 };
 
 let demo = false, current = null, history = [], busy = false, timer = null;
@@ -140,12 +141,31 @@ function render(s) {
   if (supported && hot.length) actions.push([hot.some(r => r.status === 'critical') ? 'A temperature sensor is at its critical limit' : 'A temperature sensor is running hot', `${hot.map(r => `${r.label} ${celsius(r.celsius)}`).join(', ')}. Check cooling and sustained load; one brief reading does not confirm a fault.`, '#hardware']);
   const pk = s.packages || {};
   if (supported && pk.security > 0) actions.push(['Security updates are available', `${pk.security} security update(s) are waiting. LinuxLens does not install them; plan an update window.`, '#hardware']);
+  const securityFindings = (s.security?.findings || []).filter(f => f.severity === 'critical' || f.severity === 'warn');
+  if (supported && securityFindings.length) actions.push(['Review security checklist findings', `${securityFindings.length} warning or critical security item(s) need review.`, '#security']);
   // Missing sensors and unknown location are normal on cloud VMs, so they do not count as needing attention.
   const expectedGaps = ['thermal', 'location'];
   const incomplete = Object.entries(src).filter(([k, v]) => !expectedGaps.includes(k) && (v.status === 'unavailable' || v.status === 'partial'));
   if (supported && incomplete.length) actions.push(['Some readings are incomplete', `${incomplete.length} data source(s) are unavailable or partial. Open "Reading notes" below for what to check.`, '#overview']);
   if (!actions.length) actions.push(['No threshold alerts in the current readings', 'Keep reviewing activity and trends. These checks cover resource thresholds, not a full security or health assessment.', '#resources']);
   $('actions').innerHTML = actions.map((a, i) => `<a class="action" href="${a[2]}"><span class="number">${i + 1}</span><div><b>${esc(a[0])} →</b><p>${esc(a[1])}</p></div></a>`).join('');
+
+  const security = s.security || {};
+  const findings = security.findings || [];
+  const count = severity => findings.filter(f => f.severity === severity).length;
+  $('security-source').innerHTML = sourceLine(src.security);
+  $('security-counts').innerHTML = metric('Critical', count('critical'), 'Needs prompt review.') + metric('Warnings', count('warn'), 'Review and decide what applies.') + metric('Info', count('info'), 'Context and lower-priority checks.') + metric('OK', count('ok'), 'Checks with no listed issue.');
+  const severityType = {critical: 'danger', warn: 'warn', info: 'neutral', ok: 'good'};
+  $('security-findings').innerHTML = findings.length ? findings.map(f => `<article class="security-finding"><div class="security-finding-head">${badge(String(f.severity || 'info').toUpperCase(), severityType[f.severity] || 'neutral')}<h3>${esc(f.title)}</h3></div><p>${esc(f.detail)}</p><div class="security-fix"><code>${esc(f.fix)}</code><button class="quiet" type="button" data-copy="${esc(f.fix)}">Copy suggested fix</button></div></article>`).join('') : empty('Security readings are not available yet.', 'Wait for the next LinuxLens collection or read the source note above.', 'CHECKING');
+  const sshSec = security.ssh || {};
+  $('security-ssh-summary').innerHTML = row('Distinct source IPs', sshSec.distinctIPs || 0) + row('Failed, then later successful', list(sshSec.failedThenSucceeded));
+  $('security-ssh-hours').innerHTML = sshSec.hourly?.length ? table(['Hour', 'Failed', 'Rejected'], sshSec.hourly.map(x => [x.hour, x.failed, x.rejected])) : empty('No SSH failures or rejections recorded.', 'The event history is available from the system journal or auth log.', 'NO EVENTS');
+  $('security-ssh-offenders').innerHTML = sshSec.offenders?.length ? `<h3 class="subheading">Top source IPs</h3>${table(['Source IP', 'Attempts', 'Usernames tried'], sshSec.offenders.map(x => [x.ip, x.attempts, list(x.users)]))}` : '';
+  $('security-ports').innerHTML = security.exposedPorts?.length ? table(['Port', 'Service', 'Listening address'], security.exposedPorts.map(x => [x.port, x.service, x.address])) : empty('No listed sensitive port is exposed on all interfaces.', 'This checks common database, Docker API and admin-panel ports.', 'NO LISTED PORTS');
+  $('security-privilege').innerHTML = security.privilege?.length ? table(['User', 'sudo events', 'su events', 'Failed attempts'], security.privilege.map(x => [x.user, x.sudo, x.su, x.failed])) : empty('No sudo/su journal events were available.', 'No full command lines are retained.', 'NO EVENTS');
+  $('security-web-probes').innerHTML = security.webProbing?.length ? table(['Source IP', 'Suspicious requests', 'Client errors', 'Signals'], security.webProbing.map(x => [x.ip, x.requests, x.clientErrors, list(x.signals)])) : empty('No scanner or attack patterns were counted.', 'Counts require readable Nginx or Apache access logs.', 'NO PROBES FOUND');
+  $('security-bans').innerHTML = security.fail2banBans?.length ? table(['Banned IP'], security.fail2banBans.map(ip => [ip])) : empty('No recent bans were reported.', 'Fail2ban may be inactive or its journal may have no recent bans.', 'NO RECENT BANS');
+  $('security-updates').innerHTML = row('Security updates pending', Number.isFinite(security.patchSecurity) && security.patchSecurity >= 0 ? security.patchSecurity : 'Unknown') + row('Reboot required', security.rebootRequired ? 'Yes' : 'No') + row('Packages listed for reboot', list(security.rebootPackages)) + row('Automatic update units active', list(security.autoUpdates)) + row('Running kernel', security.kernelCurrent || 'Unknown') + row('Newest installed kernel', security.kernelLatest || 'Unknown') + row('Time synchronization', security.timeSync || 'Unknown');
 
   const alert = supported && (disk >= 85 || mem >= 90 || s.cpu >= 90 || (serviceOK && critical.length) || probes.internet === 'unreachable');
   const title = !supported ? 'No Linux server is connected yet.' : alert ? 'Your server needs some attention.'
@@ -443,6 +463,10 @@ async function refreshVisitors() {
     const res = await fetch('/api/visitors');
     if (!res.ok) throw Error(`HTTP ${res.status}`);
     const visitors = await res.json();
+    if (res.headers.get('X-LinuxLens-Visitor-Log') === 'off') {
+      $('dashboard-visitors').innerHTML = empty('Visitor logging is off.', 'Set LINUXLENS_VISITOR_LOG=true to keep a bounded in-memory list of page visits.', 'TURNED OFF');
+      return;
+    }
     $('dashboard-visitors').innerHTML = visitors.length
       ? table(['Source IP', 'Browser', 'Device / OS', 'Page loads', 'Last seen'], visitors.map(v => [v.ip, v.browser, v.device, v.pageLoads, new Date(v.lastSeen).toLocaleString()]))
       : empty('No browser page loads recorded yet.', 'This list starts when the LinuxLens service starts.', 'NO VISITORS YET');
@@ -486,6 +510,14 @@ function sample() {
       byIP: [{ip: '203.0.113.40', requests: 920, errors4xx: 8, errors5xx: 0, browser: 'Chrome', device: 'Desktop/other · macOS'}, {ip: '66.249.66.1', requests: 300, errors4xx: 4, errors5xx: 2, automated: true, browser: 'Bot / script', device: 'Desktop/other · Unknown OS'}],
       topPaths: [{path: '/', requests: 600}, {path: '/pricing', requests: 210}, {path: '/robots.txt', requests: 40}]},
     serviceFailures: [{name: 'backup.service', detail: 'backup.service loaded failed failed Nightly backup', severity: 'warning'}, {name: 'fwupd-refresh.service', detail: 'fwupd-refresh.service loaded failed failed Refresh fwupd metadata', severity: 'info'}],
+    security: {checkedAt: now, patchSecurity: 3, rebootRequired: true, rebootPackages: ['linux-image-6.8.0-60-generic'], autoUpdates: ['unattended-upgrades.service'], kernelCurrent: '6.8.0-58-generic', kernelLatest: '6.8.0-60-generic', timeSync: 'synchronized', fail2banBans: ['203.0.113.99'], exposedPorts: [{port: 5432, address: '0.0.0.0', service: 'PostgreSQL'}], webProbing: [{ip: '198.51.100.44', requests: 18, clientErrors: 18, signals: ['scanner path', 'SQL injection pattern']}], privilege: [{user: 'deploy', sudo: 8, su: 0, failed: 1}], ssh: {distinctIPs: 6, failedThenSucceeded: ['198.51.100.24'], hourly: [{hour: '2026-11-27 18:00', failed: 2, rejected: 14}, {hour: '2026-11-27 19:00', failed: 1, rejected: 33}], offenders: [{ip: '203.0.113.99', attempts: 180, users: ['admin', 'oracle']}, {ip: '198.51.100.24', attempts: 3, users: ['ops']} ]}, findings: [
+      {id: 'ssh-failed-then-success', severity: 'critical', title: 'An IP failed SSH authentication, then signed in', detail: 'Source IP: 198.51.100.24', fix: 'Verify the successful sign-in and rotate credentials if it was not expected.'},
+      {id: 'port-5432', severity: 'critical', title: 'Potentially sensitive service is exposed', detail: 'Database on port 5432 is listening on all interfaces.', fix: 'Bind port 5432 to localhost/private interfaces or block it in the host and cloud firewalls.'},
+      {id: 'ssh-password-auth', severity: 'warn', title: 'SSH password sign-in is enabled', detail: 'passwordauthentication is set to yes.', fix: 'Set PasswordAuthentication no after confirming key-based access works.'},
+      {id: 'security-updates', severity: 'warn', title: 'Security updates are pending', detail: 'The package manager reports 3 security updates.', fix: 'Review and install security updates during your normal maintenance window.'},
+      {id: 'host-firewall-none', severity: 'warn', title: 'No active host firewall was detected', detail: 'UFW, firewalld and nftables did not report an enabled firewall.', fix: 'Enable a host firewall with rules appropriate for this server.'},
+      {id: 'binary-integrity-ok', severity: 'ok', title: 'LinuxLens binary checksum matches', detail: 'The running binary matches the hash recorded at install time.', fix: 'Keep release verification enabled during upgrades.'}
+    ]},
     listening: [{port: 22, address: 'All interfaces', exposure: 'all', service: 'SSH'}, {port: 443, address: 'All interfaces', exposure: 'all', service: 'HTTPS'}, {port: 5432, address: '127.0.0.1', exposure: 'local', service: 'PostgreSQL'}],
     peersTotal: 3,
     peers: [{ip: '203.0.113.40', connections: 8, direction: 'inbound', localPorts: [443], remotePorts: [50810], services: ['Inbound: HTTPS']}, {ip: '192.0.2.10', connections: 3, direction: 'inbound', localPorts: [22], remotePorts: [52134], services: ['Inbound: SSH']}, {ip: '151.101.0.223', connections: 1, direction: 'outbound', localPorts: [41200], remotePorts: [443], services: ['Outbound: HTTPS']}],
@@ -493,12 +525,24 @@ function sample() {
     processes: [{pid: '1124', name: 'postgres', user: 'postgres', rss: 893386752}, {pid: '994', name: 'node', user: 'deploy', rss: 346030080}],
     processGroups: [{name: 'postgres', count: 7, rss: 1293386752}, {name: 'node', count: 1, rss: 346030080}, {name: 'nginx', count: 5, rss: 98234496}],
     probes: {dns: 'reachable', internet: 'reachable', dnsTarget: 'example.com', tcpTarget: '1.1.1.1:443', checkedAt: now},
-    sources: {system: okSrc('/proc'), disks: okSrc('/proc/mounts + statfs'), sessions: okSrc('who -u (utmp)'), ssh: okSrc('systemd journal'), web: okSrc('access.log'), services: okSrc('systemctl --failed'), connections: okSrc('/proc/net/tcp'), probes: okSrc('DNS example.com, TCP 1.1.1.1:443'), hardware: okSrc('/proc/cpuinfo'), thermal: okSrc('/sys/class/hwmon'), location: okSrc('Amazon Web Services (EC2) instance metadata'), packages: okSrc('apt-get -s upgrade')},
+    sources: {system: okSrc('/proc'), disks: okSrc('/proc/mounts + statfs'), sessions: okSrc('who -u (utmp)'), ssh: okSrc('systemd journal'), web: okSrc('access.log'), services: okSrc('systemctl --failed'), connections: okSrc('/proc/net/tcp'), probes: okSrc('DNS example.com, TCP 1.1.1.1:443'), hardware: okSrc('/proc/cpuinfo'), thermal: okSrc('/sys/class/hwmon'), location: okSrc('Amazon Web Services (EC2) instance metadata'), packages: okSrc('apt-get -s upgrade'), security: okSrc('read-only server security checks')},
     notices: ['EXAMPLE DATA: all names, addresses and readings in this preview are illustrative.'],
   };
 }
 
 $('refresh').addEventListener('click', () => { if (!demo) refresh(true); });
+$('security-findings').addEventListener('click', event => {
+  const button = event.target.closest('[data-copy]');
+  if (!button) return;
+  const value = button.dataset.copy || '';
+  const fallback = () => {
+    const field = document.createElement('textarea'); field.value = value; field.setAttribute('readonly', ''); field.style.position = 'fixed'; field.style.opacity = '0';
+    document.body.appendChild(field); field.select(); document.execCommand('copy'); field.remove();
+  };
+  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(value).catch(fallback); else fallback();
+  button.textContent = 'Copied';
+  window.setTimeout(() => { if (button.isConnected) button.textContent = 'Copy suggested fix'; }, 1500);
+});
 $('table-filter').addEventListener('input', filterTables);
 $('show-demo').addEventListener('click', () => {
   demo = true;

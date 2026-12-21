@@ -192,6 +192,7 @@ func analyzeSSH(lines []sshLine, now time.Time) SSHActivity {
 		result.ByIP = result.ByIP[:50]
 	}
 	sort.SliceStable(result.Recent, func(i, j int) bool { return result.Recent[i].Time > result.Recent[j].Time })
+	result.Events = append([]SSHEvent(nil), result.Recent...)
 	if len(result.Recent) > 100 {
 		result.Recent = result.Recent[:100]
 	}

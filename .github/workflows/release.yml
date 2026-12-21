@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   release:
@@ -24,6 +25,19 @@ jobs:
       - name: Build Linux binaries
         run: make linux
 
+      - name: Create release checksums
+        run: sha256sum dist/linuxlens-linux-amd64 dist/linuxlens-linux-arm64 > dist/checksums.txt
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3.8.2
+
+      - name: Sign checksums (keyless)
+        run: |
+          cosign sign-blob --yes \
+            --output-signature dist/checksums.txt.sig \
+            --output-certificate dist/checksums.txt.pem \
+            dist/checksums.txt
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -31,4 +45,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME"
           dist/linuxlens-linux-amd64
           dist/linuxlens-linux-arm64
+          dist/checksums.txt
+          dist/checksums.txt.sig
+          dist/checksums.txt.pem
           --generate-notes

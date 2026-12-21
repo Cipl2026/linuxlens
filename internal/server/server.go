@@ -30,6 +30,16 @@ type Options struct {
 	// name or Tailscale MagicDNS name). IP-literal hosts, localhost and the
 	// machine's hostname are always accepted. "*" accepts any host.
 	AllowedHosts []string
+	AuthUser string
+	AuthPasswordHash string
+	APIToken string
+	SessionTTL time.Duration
+	VisitorLog bool
+	TrustedProxies []*net.IPNet
+	DisableLoopback bool
+	RequestRate float64
+	RequestBurst int
+	MaxConcurrent int
 	// MinForceInterval limits how often ?refresh=1 can trigger a full collection.
 	MinForceInterval time.Duration
 	// Interval between background collections.
@@ -57,6 +67,7 @@ type Server struct {
 	collector *monitor.Collector
 	assets    fs.FS
 	hostname  string
+	auth      *authState
 
 	collectMu sync.Mutex
 	lastForce time.Time
@@ -68,7 +79,13 @@ type Server struct {
 
 	visitsMu sync.Mutex
 	visits   map[string]dashboardVisit
+	limitMu sync.Mutex
+	buckets map[string]requestBucket
+	refusalLog map[string]time.Time
+	concurrent chan struct{}
 }
+
+type requestBucket struct { tokens float64; updated time.Time }
 
 const historySize = 360 // one hour at the default 10 s interval
 
@@ -80,8 +97,11 @@ func New(collector *monitor.Collector, assets fs.FS, opts Options) *Server {
 	if opts.Interval <= 0 {
 		opts.Interval = 10 * time.Second
 	}
+	if opts.RequestRate <= 0 { opts.RequestRate = 20 }
+	if opts.RequestBurst <= 0 { opts.RequestBurst = 40 }
+	if opts.MaxConcurrent <= 0 { opts.MaxConcurrent = 256 }
 	host, _ := os.Hostname()
-	return &Server{opts: opts, collector: collector, assets: assets, hostname: strings.ToLower(host), visits: map[string]dashboardVisit{}}
+	return &Server{opts: opts, collector: collector, assets: assets, hostname: strings.ToLower(host), visits: map[string]dashboardVisit{}, auth: newAuthState(opts.AuthUser, opts.AuthPasswordHash, opts.APIToken, opts.SessionTTL), buckets: map[string]requestBucket{}, refusalLog: map[string]time.Time{}, concurrent: make(chan struct{}, opts.MaxConcurrent)}
 }
 
 // Collect takes one sample and stores it. It reports whether a forced
@@ -169,6 +189,11 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		writeJSON(w, out)
 	})
 	mux.HandleFunc("/api/visitors", func(w http.ResponseWriter, r *http.Request) {
+		if !s.opts.VisitorLog {
+			w.Header().Set("X-LinuxLens-Visitor-Log", "off")
+			writeJSON(w, []dashboardVisit{})
+			return
+		}
 		s.visitsMu.Lock()
 		list := make([]dashboardVisit, 0, len(s.visits))
 		for _, v := range s.visits {
@@ -186,16 +211,38 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+		formAction := "none"
+		if r.URL.Path == "/login" { formAction = "'self'" }
+		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action "+formAction)
+		h.Set("Permissions-Policy", "geolocation=(), camera=(), microphone=()")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		if s.requestTLS(r) { h.Set("Strict-Transport-Security", "max-age=31536000") }
 		h.Set("Cache-Control", "no-store")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		loginPost := r.URL.Path == "/login" && r.Method == http.MethodPost
+		logoutPost := r.URL.Path == "/logout" && r.Method == http.MethodPost
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !loginPost && !logoutPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		ip := clientIP(r)
+		ip := s.requestIP(r)
+		select {
+		case s.concurrent <- struct{}{}:
+			defer func(){ <-s.concurrent }()
+		default:
+			s.logRefusal(ipText(ip), r.URL.Path, "request concurrency limit")
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "Too many concurrent requests", http.StatusTooManyRequests)
+			return
+		}
+		if !s.allowRequest(ip, time.Now()) {
+			s.logRefusal(ipText(ip), r.URL.Path, "request rate limit")
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "Too many requests", http.StatusTooManyRequests)
+			return
+		}
 		if !s.clientAllowed(ip) {
-			log.Printf("refused client %s (not in LINUXLENS_ALLOW)", ip)
+			s.logRefusal(ipText(ip), r.URL.Path, "not in LINUXLENS_ALLOW")
 			http.Error(w, "LinuxLens: this address is not allowed to view the dashboard. Add it to LINUXLENS_ALLOW in /etc/linuxlens/linuxlens.env.", http.StatusForbidden)
 			return
 		}
@@ -203,7 +250,29 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 			http.Error(w, "LinuxLens: unrecognised host name. Open the dashboard by IP address, or add this name to LINUXLENS_ALLOWED_HOSTS in /etc/linuxlens/linuxlens.env.", http.StatusMisdirectedRequest)
 			return
 		}
-		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+		if s.serveLogin(w, r) || s.serveLogout(w, r) { return }
+		authenticated := !s.auth.enabled()
+		if s.auth.enabled() {
+			if cookie, err := r.Cookie(sessionCookie); err == nil { authenticated = s.auth.valid(cookie.Value, time.Now()) }
+			if strings.HasPrefix(r.URL.Path, "/api/") && s.auth.bearerOK(r.Header.Get("Authorization")) { authenticated = true }
+			if r.URL.Path == "/api/health" || r.URL.Path == "/style.css" { authenticated = true }
+			if !authenticated {
+				s.logRefusal(ipText(ip), r.URL.Path, "authentication required")
+				if strings.HasPrefix(r.URL.Path, "/api/") {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte("{\"error\":\"authentication required\"}\n"))
+				} else { http.Redirect(w, r, "/login", http.StatusSeeOther) }
+				return
+			}
+		} else if s.auth.hasAPIToken && strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health" && !s.auth.bearerOK(r.Header.Get("Authorization")) {
+			s.logRefusal(ipText(ip), r.URL.Path, "API bearer token required")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("{\"error\":\"bearer token required\"}\n"))
+			return
+		}
+		if s.opts.VisitorLog && (r.URL.Path == "/" || r.URL.Path == "/index.html") {
 			s.recordVisit(ip, r.UserAgent())
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") && !s.isReady() {
@@ -231,6 +300,16 @@ func writeJSON(w http.ResponseWriter, v any) {
 // health reports version and data-source status. ?format=text gives one
 // line per source for the installer and for humans.
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	ip := s.requestIP(r)
+	full := ip != nil && ip.IsLoopback()
+	if s.auth.enabled() {
+		if cookie, err := r.Cookie(sessionCookie); err == nil && s.auth.valid(cookie.Value, time.Now()) { full = true }
+	}
+	if s.auth.bearerOK(r.Header.Get("Authorization")) { full = true }
+	if !full {
+		writeJSON(w, map[string]string{"status": "ok"})
+		return
+	}
 	s.mu.RLock()
 	snap := s.latest
 	s.mu.RUnlock()
@@ -266,6 +345,79 @@ func clientIP(r *http.Request) net.IP {
 	return net.ParseIP(host)
 }
 
+func (s *Server) requestIP(r *http.Request) net.IP {
+	peer := clientIP(r)
+	if peer == nil || !s.proxyTrusted(peer) { return peer }
+	parse := func(value string) []net.IP {
+		var out []net.IP
+		for _, part := range strings.Split(value, ",") {
+			ip := net.ParseIP(strings.TrimSpace(part))
+			if ip == nil { return nil }
+			out = append(out, ip)
+		}
+		return out
+	}
+	chain := parse(r.Header.Get("X-Forwarded-For"))
+	if len(chain) == 0 {
+		if ip := net.ParseIP(strings.TrimSpace(r.Header.Get("X-Real-IP"))); ip != nil { return ip }
+		return peer
+	}
+	chain = append(chain, peer)
+	for i := len(chain)-1; i >= 0; i-- {
+		if !s.proxyTrusted(chain[i]) { return chain[i] }
+	}
+	return chain[0]
+}
+
+func (s *Server) proxyTrusted(ip net.IP) bool {
+	for _, n := range s.opts.TrustedProxies { if n != nil && n.Contains(ip) { return true } }
+	return false
+}
+
+func (s *Server) requestTLS(r *http.Request) bool {
+	if r.TLS != nil { return true }
+	peer := clientIP(r)
+	return peer != nil && s.proxyTrusted(peer) && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+func (s *Server) allowRequest(ip net.IP, now time.Time) bool {
+	key := ipText(ip)
+	s.limitMu.Lock()
+	defer s.limitMu.Unlock()
+	if len(s.buckets) >= 4096 {
+		for k, b := range s.buckets { if now.Sub(b.updated) > time.Minute { delete(s.buckets, k) } }
+		if len(s.buckets) >= 4096 {
+			oldKey := ""; var old time.Time
+			for k, b := range s.buckets { if oldKey == "" || b.updated.Before(old) { oldKey, old = k, b.updated } }
+			delete(s.buckets, oldKey)
+		}
+	}
+	b := s.buckets[key]
+	if b.updated.IsZero() { b.tokens = float64(s.opts.RequestBurst) } else {
+		b.tokens += now.Sub(b.updated).Seconds() * s.opts.RequestRate
+		if b.tokens > float64(s.opts.RequestBurst) { b.tokens = float64(s.opts.RequestBurst) }
+	}
+	b.updated = now
+	if b.tokens < 1 { s.buckets[key] = b; return false }
+	b.tokens--
+	s.buckets[key] = b
+	return true
+}
+
+func (s *Server) logRefusal(ip, path, reason string) {
+	now := time.Now()
+	s.limitMu.Lock()
+	last := s.refusalLog[ip]
+	if now.Sub(last) < time.Minute { s.limitMu.Unlock(); return }
+	s.refusalLog[ip] = now
+	if len(s.refusalLog) > 4096 {
+		for key, at := range s.refusalLog { if now.Sub(at) > 10*time.Minute { delete(s.refusalLog, key) } }
+		if len(s.refusalLog) > 4096 { for key := range s.refusalLog { delete(s.refusalLog, key); break } }
+	}
+	s.limitMu.Unlock()
+	log.Printf("linuxlens: access refused ip=%s path=%s reason=%s", logField(ip), logField(path), logField(reason))
+}
+
 func (s *Server) clientAllowed(ip net.IP) bool {
 	if len(s.opts.Allow) == 0 {
 		return true
@@ -273,7 +425,7 @@ func (s *Server) clientAllowed(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	if ip.IsLoopback() {
+	if ip.IsLoopback() && !s.opts.DisableLoopback {
 		return true
 	}
 	if v4 := ip.To4(); v4 != nil {

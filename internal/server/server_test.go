@@ -3,12 +3,16 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"net/http"
 	"net/http/httptest"
+	"net"
 	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 
 	"linuxlens/deploy"
 	"linuxlens/internal/monitor"
@@ -16,7 +20,7 @@ import (
 
 func newTestServer(t *testing.T, opts Options) (*Server, http.Handler) {
 	t.Helper()
-	assets := fstest.MapFS{"index.html": {Data: []byte("<!doctype html>ok")}, "app.js": {Data: []byte("")}}
+	assets := fstest.MapFS{"index.html": {Data: []byte("<!doctype html>ok")}, "login.html": {Data: []byte("<form method=post></form>")}, "app.js": {Data: []byte("")}, "style.css": {Data: []byte("")}}
 	s := New(monitor.NewCollector(monitor.Config{Probes: false}), assets, opts)
 	s.Collect(context.Background(), false)
 	return s, s.Handler(context.Background())
@@ -124,7 +128,7 @@ func TestHealthText(t *testing.T) {
 }
 
 func TestVisitorLogIsBounded(t *testing.T) {
-	s, h := newTestServer(t, Options{})
+	s, h := newTestServer(t, Options{VisitorLog: true})
 	for i := 0; i < 80; i++ {
 		r := httptest.NewRequest("GET", "/", nil)
 		r.RemoteAddr = "192.0.2." + string(rune('0'+i%10)) + string(rune('0'+i/10)) + ":1"
@@ -134,6 +138,80 @@ func TestVisitorLogIsBounded(t *testing.T) {
 	if len(s.visits) > 50 {
 		t.Errorf("visits = %d, want <= 50", len(s.visits))
 	}
+}
+
+func TestTrustedProxyClientIP(t *testing.T) {
+	proxies, err := ParseCIDRs("127.0.0.1,10.0.0.0/8")
+	if err != nil { t.Fatal(err) }
+	s := New(monitor.NewCollector(monitor.Config{}), fstest.MapFS{}, Options{TrustedProxies: proxies})
+	cases := []struct{ name, remote, forwarded, real, want string }{
+		{"trusted chain", "10.0.0.2:80", "198.51.100.8, 10.0.0.3", "", "198.51.100.8"},
+		{"rightmost untrusted", "10.0.0.2:80", "203.0.113.4, 198.51.100.9, 10.0.0.3", "", "198.51.100.9"},
+		{"untrusted peer ignores headers", "192.0.2.8:80", "203.0.113.4", "203.0.113.5", "192.0.2.8"},
+		{"trusted real ip fallback", "127.0.0.1:80", "bad", "203.0.113.6", "203.0.113.6"},
+	}
+	for _, tc := range cases { t.Run(tc.name, func(t *testing.T) {
+		r := httptest.NewRequest("GET", "/", nil); r.RemoteAddr = tc.remote
+		r.Header.Set("X-Forwarded-For", tc.forwarded); r.Header.Set("X-Real-IP", tc.real)
+		if got := s.requestIP(r).String(); got != tc.want { t.Fatalf("got %s, want %s", got, tc.want) }
+	}) }
+}
+
+func TestHealthHidesDetailsFromRemoteUnauthenticatedClients(t *testing.T) {
+	_, h := newTestServer(t, Options{Version: "secret-version"})
+	remote := do(h, "GET", "/api/health", "203.0.113.4:1", "server.example")
+	if strings.Contains(remote.Body.String(), "secret-version") || remote.Body.String() != "{\"status\":\"ok\"}\n" { t.Fatalf("remote health leaked details: %s", remote.Body.String()) }
+	local := do(h, "GET", "/api/health", "127.0.0.1:1", "localhost")
+	if !strings.Contains(local.Body.String(), "secret-version") { t.Fatalf("loopback health lacks details: %s", local.Body.String()) }
+}
+
+func TestClientAllowedCanDisableLoopbackExemption(t *testing.T) {
+	nets, _ := ParseCIDRs("203.0.113.0/24")
+	s := New(monitor.NewCollector(monitor.Config{}), fstest.MapFS{}, Options{Allow: nets, DisableLoopback: true})
+	if s.clientAllowed(net.ParseIP("127.0.0.1")) { t.Fatal("loopback should be denied when exemption is disabled") }
+}
+
+func TestLoginSessionAndLogout(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("correct horse battery"), bcrypt.MinCost)
+	if err != nil { t.Fatal(err) }
+	_, h := newTestServer(t, Options{AuthUser: "admin", AuthPasswordHash: string(hash)})
+	if got := do(h, "GET", "/", "192.0.2.10:1", "server.example").Code; got != http.StatusSeeOther { t.Fatalf("unauthenticated page status %d", got) }
+	if got := do(h, "GET", "/api/snapshot", "192.0.2.10:1", "server.example").Code; got != http.StatusUnauthorized { t.Fatalf("unauthenticated API status %d", got) }
+	form := url.Values{"username": {"admin"}, "password": {"correct horse battery"}}
+	r := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Origin", "http://server.example")
+	r.RemoteAddr, r.Host = "192.0.2.10:1", "server.example"
+	w := httptest.NewRecorder(); h.ServeHTTP(w, r)
+	if w.Code != http.StatusSeeOther { t.Fatalf("login status %d: %s", w.Code, w.Body.String()) }
+	var cookie *http.Cookie
+	for _, c := range w.Result().Cookies() { if c.Name == sessionCookie { cookie = c } }
+	if cookie == nil || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode { t.Fatalf("unsafe or missing session cookie: %#v", cookie) }
+	r = httptest.NewRequest("GET", "/api/snapshot", nil); r.RemoteAddr, r.Host = "192.0.2.10:1", "server.example"; r.AddCookie(cookie)
+	w = httptest.NewRecorder(); h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK { t.Fatalf("authenticated API status %d: %s", w.Code, w.Body.String()) }
+	r = httptest.NewRequest(http.MethodPost, "/logout", nil); r.RemoteAddr, r.Host = "192.0.2.10:1", "server.example"; r.Header.Set("Origin", "http://server.example"); r.AddCookie(cookie)
+	w = httptest.NewRecorder(); h.ServeHTTP(w, r)
+	if w.Code != http.StatusSeeOther { t.Fatalf("logout status %d", w.Code) }
+	r = httptest.NewRequest("GET", "/api/snapshot", nil); r.RemoteAddr, r.Host = "192.0.2.10:1", "server.example"; r.AddCookie(cookie)
+	w = httptest.NewRecorder(); h.ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized { t.Fatalf("revoked session status %d", w.Code) }
+}
+
+func TestLoginThrottleAndCSRF(t *testing.T) {
+	hash, _ := bcrypt.GenerateFromPassword([]byte("secret"), bcrypt.MinCost)
+	_, h := newTestServer(t, Options{AuthUser: "admin", AuthPasswordHash: string(hash)})
+	bad := url.Values{"username": {"admin"}, "password": {"wrong"}}
+	for i := 0; i < 5; i++ {
+		r := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(bad.Encode())); r.Header.Set("Content-Type", "application/x-www-form-urlencoded"); r.Header.Set("Origin", "http://server.example"); r.RemoteAddr, r.Host = "192.0.2.20:1", "server.example"
+		w := httptest.NewRecorder(); h.ServeHTTP(w, r); if w.Code != http.StatusSeeOther { t.Fatalf("failure %d returned %d", i, w.Code) }
+	}
+	r := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(bad.Encode())); r.Header.Set("Content-Type", "application/x-www-form-urlencoded"); r.Header.Set("Origin", "http://server.example"); r.RemoteAddr, r.Host = "192.0.2.20:1", "server.example"
+	w := httptest.NewRecorder(); h.ServeHTTP(w, r)
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" { t.Fatalf("blocked login status %d headers %v", w.Code, w.Header()) }
+	r = httptest.NewRequest(http.MethodPost, "/login", nil); r.Header.Set("Origin", "http://evil.example"); r.RemoteAddr, r.Host = "192.0.2.21:1", "server.example"
+	w = httptest.NewRecorder(); h.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden { t.Fatalf("CSRF status %d", w.Code) }
 }
 
 func TestUnitFile(t *testing.T) {

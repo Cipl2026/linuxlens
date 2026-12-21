@@ -39,9 +39,11 @@ Who can open the dashboard (saved in /etc/linuxlens/linuxlens.env):
   --allow LIST          client IPs/CIDRs allowed, comma separated,
                         e.g. 203.0.113.5,100.64.0.0/10
   --allowed-hosts LIST  extra host names for the address bar (DNS names)
+  --insecure-public     explicitly allow a non-loopback listener with no
+                        sign-in or IP allow list (unsafe)
   --open-firewall       add UFW/firewalld rules for the --allow addresses only
   -y, --yes             do not ask questions (keeps existing settings; a new
-                        install listens on all interfaces)
+                        install listens on 127.0.0.1 unless --listen is set)
 
 Remove:
   --uninstall           stop and remove the service and binary
@@ -60,6 +62,7 @@ ALLOW=""
 ALLOW_SET=false
 ALLOWED_HOSTS=""
 ALLOWED_HOSTS_SET=false
+INSECURE_PUBLIC=false
 OPEN_FIREWALL=false
 ASSUME_YES=false
 UNINSTALL=false
@@ -73,6 +76,7 @@ while [[ $# -gt 0 ]]; do
     --listen) LISTEN="${2:?--listen needs ADDR:PORT}"; shift 2 ;;
     --allow) ALLOW="${2-}"; ALLOW_SET=true; shift 2 ;;
     --allowed-hosts) ALLOWED_HOSTS="${2-}"; ALLOWED_HOSTS_SET=true; shift 2 ;;
+    --insecure-public) INSECURE_PUBLIC=true; shift ;;
     --open-firewall) OPEN_FIREWALL=true; shift ;;
     -y|--yes) ASSUME_YES=true; shift ;;
     --uninstall) UNINSTALL=true; shift ;;
@@ -175,6 +179,19 @@ download_release() {
   say "Downloading ${ASSET} (${VERSION}) from github.com/${REPO}..."
   fetch "$base/$ASSET" "$TMP_DIR/linuxlens" || return 1
   fetch "$base/checksums.txt" "$TMP_DIR/checksums.txt" || { warn "The release has no checksums.txt; refusing to install an unverified binary."; return 1; }
+  if command -v cosign >/dev/null 2>&1; then
+    fetch "$base/checksums.txt.sig" "$TMP_DIR/checksums.txt.sig" || fail "Could not download the checksum signature."
+    fetch "$base/checksums.txt.pem" "$TMP_DIR/checksums.txt.pem" || fail "Could not download the checksum signing certificate."
+    cosign verify-blob "$TMP_DIR/checksums.txt" \
+      --signature "$TMP_DIR/checksums.txt.sig" \
+      --certificate "$TMP_DIR/checksums.txt.pem" \
+      --certificate-identity-regexp "^https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/v.*$" \
+      --certificate-oidc-issuer "https://token.actions.githubusercontent.com" >/dev/null \
+      || fail "Signature verification failed for checksums.txt. Nothing was installed."
+    say "Release signature verified."
+  else
+    warn "cosign is not installed; checksums.txt signature was not verified (SHA-256 binary check still applies)."
+  fi
   local expected actual
   expected="$(awk -v f="$ASSET" '$2 == f || $2 == "*"f {print $1}' "$TMP_DIR/checksums.txt")"
   actual="$(sha256_of "$TMP_DIR/linuxlens")"
@@ -243,13 +260,13 @@ set_env() { # set_env KEY VALUE (empty VALUE removes the key)
   local tmp="$TMP_DIR/env"
   [[ -f "$ENV_PATH" ]] && grep -v -E "^#?$1=" "$ENV_PATH" >"$tmp" || : >"$tmp"
   [[ -n "$2" ]] && printf '%s=%s\n' "$1" "$2" >>"$tmp"
-  install -o root -g root -m 0644 "$tmp" "$ENV_PATH"
+  install -o root -g root -m 0640 "$tmp" "$ENV_PATH"
 }
 
 install -d -o root -g root -m 0755 "$CONFIG_DIR"
 if [[ ! -f "$ENV_PATH" ]]; then
   printf '# LinuxLens settings, kept across upgrades. After editing: sudo systemctl restart linuxlens\n# All options: https://github.com/%s#settings\n' "$REPO" >"$TMP_DIR/env.new"
-  install -o root -g root -m 0644 "$TMP_DIR/env.new" "$ENV_PATH"
+  install -o root -g root -m 0640 "$TMP_DIR/env.new" "$ENV_PATH"
 fi
 # Older versions used a dashboard token; it is no longer used.
 if grep -q '^LINUXLENS_TOKEN=' "$ENV_PATH"; then
@@ -305,23 +322,46 @@ if [[ -z "$LISTEN" && "$FIRST_INSTALL" == true && "$ALLOW_SET" == false && "$INT
        [[ -n "$ALLOW" ]] || fail "No IP address given."
        ALLOW_SET=true
        LISTEN="0.0.0.0:${DEFAULT_PORT}" ;;
-    4) LISTEN="0.0.0.0:${DEFAULT_PORT}" ;;
+    4)
+       echo "WARNING: LinuxLens will listen on every network interface. Restrict TCP ${DEFAULT_PORT} in your firewall before continuing."
+       INSECURE_PUBLIC=true
+       LISTEN="0.0.0.0:${DEFAULT_PORT}" ;;
     *) fail "Unknown choice: $CHOICE" ;;
   esac
 fi
-if [[ -z "$LISTEN" && "$FIRST_INSTALL" == true ]]; then
+if [[ -z "$LISTEN" && "$FIRST_INSTALL" == true && "$ALLOW_SET" == true ]]; then
   LISTEN="0.0.0.0:${DEFAULT_PORT}"
+elif [[ -z "$LISTEN" && "$FIRST_INSTALL" == true ]]; then
+  LISTEN="127.0.0.1:${DEFAULT_PORT}"
+  say "Non-interactive install: dashboard is local-only at http://${LISTEN}. Reach it with: ssh -L ${DEFAULT_PORT}:127.0.0.1:${DEFAULT_PORT} <user>@<server>"
 fi
 [[ -n "$LISTEN" ]] && set_env LINUXLENS_LISTEN "$LISTEN"
 [[ "$ALLOW_SET" == true ]] && set_env LINUXLENS_ALLOW "$ALLOW"
 [[ "$ALLOWED_HOSTS_SET" == true ]] && set_env LINUXLENS_ALLOWED_HOSTS "$ALLOWED_HOSTS"
+if [[ "$INSECURE_PUBLIC" == true ]]; then
+  warn "Explicit unsafe public access is enabled without an IP allow list or sign-in."
+  set_env LINUXLENS_INSECURE_PUBLIC true
+fi
 LISTEN="$(get_env LINUXLENS_LISTEN)"
 ALLOW="$(get_env LINUXLENS_ALLOW)"
 PORT="${LISTEN##*:}"
 LISTEN_HOST="${LISTEN%:*}"
 LISTEN_HOST="${LISTEN_HOST#[}"; LISTEN_HOST="${LISTEN_HOST%]}"
 # Validate the settings with the new binary before touching the running service.
-"$TMP_DIR/linuxlens" -listen "$LISTEN" -allow "$ALLOW" -check >/dev/null || fail "Invalid settings in $ENV_PATH."
+LINUXLENS_AUTH_USER="$(get_env LINUXLENS_AUTH_USER)" \
+LINUXLENS_AUTH_PASSWORD_HASH="$(get_env LINUXLENS_AUTH_PASSWORD_HASH)" \
+LINUXLENS_INSECURE_PUBLIC="$(get_env LINUXLENS_INSECURE_PUBLIC)" \
+LINUXLENS_API_TOKEN="$(get_env LINUXLENS_API_TOKEN)" \
+LINUXLENS_SESSION_TTL="$(get_env LINUXLENS_SESSION_TTL)" \
+LINUXLENS_TLS_CERT="$(get_env LINUXLENS_TLS_CERT)" \
+LINUXLENS_TLS_KEY="$(get_env LINUXLENS_TLS_KEY)" \
+LINUXLENS_TRUSTED_PROXIES="$(get_env LINUXLENS_TRUSTED_PROXIES)" \
+LINUXLENS_ALLOW_LOOPBACK="$(get_env LINUXLENS_ALLOW_LOOPBACK)" \
+LINUXLENS_VISITOR_LOG="$(get_env LINUXLENS_VISITOR_LOG)" \
+LINUXLENS_REQUEST_RATE="$(get_env LINUXLENS_REQUEST_RATE)" \
+LINUXLENS_REQUEST_BURST="$(get_env LINUXLENS_REQUEST_BURST)" \
+LINUXLENS_MAX_CONCURRENT="$(get_env LINUXLENS_MAX_CONCURRENT)" \
+  "$TMP_DIR/linuxlens" -listen "$LISTEN" -allow "$ALLOW" -check >/dev/null || fail "Invalid settings in $ENV_PATH."
 
 # ---------------------------------------------------------------- install
 install -o root -g root -m 0755 "$TMP_DIR/linuxlens" "$INSTALL_PATH.new"
@@ -339,6 +379,10 @@ if ! getent passwd linuxlens >/dev/null 2>&1; then
   fi
   say "Created the unprivileged system user 'linuxlens'."
 fi
+chown root:linuxlens "$ENV_PATH"
+chmod 0640 "$ENV_PATH"
+printf '%s  %s\n' "$(sha256_of "$TMP_DIR/linuxlens")" "$ASSET" >"$TMP_DIR/installed.sha256"
+install -o root -g linuxlens -m 0640 "$TMP_DIR/installed.sha256" "$CONFIG_DIR/installed.sha256"
 
 # Write the unit embedded in the binary, keeping only groups that exist here.
 GROUPS_FOUND=()

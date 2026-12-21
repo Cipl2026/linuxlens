@@ -50,6 +50,7 @@ type Config struct {
 	LocationPrecision string
 	// SlowInterval is how often location and package checks repeat.
 	SlowInterval time.Duration
+	SecurityInterval time.Duration
 }
 
 func (c Config) withDefaults() Config {
@@ -76,6 +77,7 @@ func (c Config) withDefaults() Config {
 	if c.SlowInterval <= 0 {
 		c.SlowInterval = 6 * time.Hour
 	}
+	if c.SecurityInterval <= 0 { c.SecurityInterval = 10 * time.Minute }
 	return c
 }
 
@@ -109,6 +111,9 @@ type Collector struct {
 
 	web   *webTracker
 	webAt time.Time
+	security Security
+	securitySource Source
+	securityAt time.Time
 }
 
 // NewCollector returns a Collector using cfg (zero values get defaults).
@@ -208,7 +213,7 @@ func (c *Collector) Collect(ctx context.Context, force bool) Snapshot {
 		Disks: []Disk{}, Processes: []Process{}, ProcessGroups: []ProcessGroup{}, Accounts: []Account{},
 		Sessions: []Session{}, Peers: []Peer{}, Listening: []ListenPort{}, Network: []Network{},
 		ServiceFailures: []ServiceFailure{}, Sources: map[string]Source{}, Notices: []string{},
-		SSH: SSHActivity{ByIP: []SSHIP{}, Recent: []SSHEvent{}}, Web: WebActivity{ByIP: []WebIP{}, TopPaths: []PathCount{}, Sources: []string{}},
+		SSH: SSHActivity{ByIP: []SSHIP{}, Recent: []SSHEvent{}}, Web: WebActivity{ByIP: []WebIP{}, TopPaths: []PathCount{}, Sources: []string{}, Probing: []WebProbe{}},
 	}
 	s.Host, _ = os.Hostname()
 	s.Kernel = read("/proc/sys/kernel/osrelease")
@@ -258,6 +263,13 @@ func (c *Collector) Collect(ctx context.Context, force bool) Snapshot {
 		c.webAt = now
 	}
 	s.Web, s.Sources["web"] = c.web.summary(now)
+	if c.securityAt.IsZero() || now.Sub(c.securityAt) >= c.cfg.SecurityInterval {
+		securityCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		c.security, c.securitySource = collectSecurity(securityCtx, now, c.root, s)
+		cancel()
+		c.securityAt = now
+	}
+	s.Security, s.Sources["security"] = c.security, c.securitySource
 
 	for key, src := range s.Sources {
 		if (src.Status == StatusUnavailable || src.Status == StatusPartial) && src.Reason != "" {
@@ -307,6 +319,8 @@ func sourceLabel(key string) string {
 		return "Package updates"
 	case "hardware":
 		return "CPU details"
+	case "security":
+		return "Security checklist"
 	}
 	return key
 }

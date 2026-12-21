@@ -222,6 +222,7 @@ type SSHActivity struct {
 	Source      string     `json:"source"`
 	ByIP        []SSHIP    `json:"byIP"`
 	Recent      []SSHEvent `json:"recent"`
+	Events      []SSHEvent `json:"-"`
 }
 
 type WebIP struct {
@@ -250,6 +251,39 @@ type WebActivity struct {
 	ByIP          []WebIP     `json:"byIP"`
 	TopPaths      []PathCount `json:"topPaths"`
 	Sources       []string    `json:"sources"`
+	Probing       []WebProbe  `json:"probing"`
+}
+
+type WebProbe struct {
+	IP        string   `json:"ip"`
+	Requests  int      `json:"requests"`
+	ClientErrors int  `json:"clientErrors"`
+	Signals   []string `json:"signals"`
+}
+
+type SecurityFinding struct {
+	ID       string `json:"id"`
+	Severity string `json:"severity"` // ok, info, warn, critical
+	Title    string `json:"title"`
+	Detail   string `json:"detail"`
+	Fix      string `json:"fix"`
+}
+
+type Security struct {
+	Findings []SecurityFinding `json:"findings"`
+	CheckedAt time.Time `json:"checkedAt"`
+	SSH SecuritySSH `json:"ssh"`
+	ExposedPorts []ListenPort `json:"exposedPorts"`
+	WebProbing []WebProbe `json:"webProbing"`
+	Privilege []PrivilegeUse `json:"privilege"`
+	Fail2banBans []string `json:"fail2banBans"`
+	RebootRequired bool `json:"rebootRequired"`
+	RebootPackages []string `json:"rebootPackages"`
+	AutoUpdates []string `json:"autoUpdates"`
+	KernelCurrent string `json:"kernelCurrent"`
+	KernelLatest string `json:"kernelLatest"`
+	TimeSync string `json:"timeSync"`
+	PatchSecurity int `json:"patchSecurity"`
 }
 
 type Snapshot struct {
@@ -281,6 +315,7 @@ type Snapshot struct {
 	ServiceFailures []ServiceFailure  `json:"serviceFailures"`
 	SSH             SSHActivity       `json:"ssh"`
 	Web             WebActivity       `json:"web"`
+	Security        Security          `json:"security"`
 	Probes          Probes            `json:"probes"`
 	DNS             string            `json:"dns"`
 	Internet        string            `json:"internet"`
