@@ -62,9 +62,13 @@ const pages = {
   hardware: ['Hardware & health', 'What is this machine, and is it healthy?', 'Temperature, location, processor, load, updates, and uptime.'],
   services: ['Apps & services', 'Which applications need attention?', 'Failed services and the programs using the most memory.'],
   security: ['Security', 'What should you review?', 'A read-only checklist of common server security settings and activity.'],
+  alerts: ['Alerts', 'What needs your attention now?', 'Sound alerts for internet loss and power-source changes.'],
 };
 
 let demo = false, current = null, history = [], busy = false, timer = null;
+let alertPrevious = {internet: null, power: null};
+let alertSoundEnabled = localStorage.getItem('linuxlens.alertSound') === 'true';
+let alertAudio = null;
 
 function navigate() {
   const key = location.hash.slice(1);
@@ -116,6 +120,8 @@ function render(s) {
   const ssh = s.ssh || {};
   const web = s.web || {};
   const probes = s.probes || {dns: s.dns, internet: s.internet};
+
+  renderAlerts(s, supported, probes);
 
   $('preview-banner').hidden = supported || demo;
   $('demo-banner').hidden = !demo;
@@ -306,6 +312,46 @@ function render(s) {
 
   renderChart(supported);
   filterTables();
+}
+
+function beepFiveTimes() {
+  if (!alertSoundEnabled) return;
+  const AudioContext = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContext) return;
+  alertAudio ||= new AudioContext();
+  const ctx = alertAudio;
+  if (ctx.state === 'suspended') ctx.resume();
+  const start = ctx.currentTime;
+  for (let i = 0; i < 5; i++) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine'; osc.frequency.value = 880;
+    gain.gain.setValueAtTime(0.0001, start + i * 0.28);
+    gain.gain.exponentialRampToValueAtTime(0.18, start + i * 0.28 + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + i * 0.28 + 0.18);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(start + i * 0.28); osc.stop(start + i * 0.28 + 0.2);
+  }
+}
+
+function renderAlerts(s, supported, probes) {
+  const internet = probes.internet || 'unknown';
+  const powers = Array.isArray(s.powerSources) ? s.powerSources : [];
+  const powerOffline = powers.length > 0 && powers.some(x => x.hasOnline && !x.online);
+  const internetDown = internet === 'unreachable';
+  if (alertPrevious.internet === 'reachable' && internetDown) beepFiveTimes();
+  if (alertPrevious.power === true && powers.length && powerOffline) beepFiveTimes();
+  alertPrevious.internet = internet === 'reachable' ? 'reachable' : internetDown ? 'unreachable' : alertPrevious.internet;
+  alertPrevious.power = powers.length ? !powerOffline : alertPrevious.power;
+  const active = internetDown || powerOffline;
+  const state = $('alerts-state');
+  if (state) { state.textContent = active ? 'ATTENTION' : 'ALL CLEAR'; state.className = `badge ${active ? 'bad' : 'good'}`; }
+  if (!$('alert-cards')) return;
+  $('alert-cards').innerHTML = metric('Internet', internetDown ? 'DOWN' : internet === 'reachable' ? 'Reachable' : 'Unknown', internetDown ? 'The outbound TCP probe failed.' : 'Based on the latest DNS/TCP probe.', null, internetDown ? 'Alert' : '') +
+    metric('Power source', powers.length ? (powerOffline ? 'Offline' : 'Online') : 'Not exposed', powers.length ? powers.map(x => `${x.name}: ${x.online ? 'online' : 'offline'}`).join(', ') : 'No battery, UPS, or mains state is exposed by this server.', null, powerOffline ? 'Alert' : '');
+  $('alert-details').innerHTML = row('Sound alerts', alertSoundEnabled ? 'Enabled' : 'Disabled') + row('Internet alert', 'Five beeps once when status changes to unreachable') + row('Power alert', powers.length ? 'Five beeps when an exposed source changes offline' : 'Unavailable on this host') + row('Last probe', dateOf(probes.checkedAt));
+  const checkbox = $('alert-sound-enabled');
+  if (checkbox && checkbox.checked !== alertSoundEnabled) checkbox.checked = alertSoundEnabled;
 }
 
 function renderHardware(s, supported, src, unavailable) {
@@ -544,6 +590,8 @@ $('security-findings').addEventListener('click', event => {
   window.setTimeout(() => { if (button.isConnected) button.textContent = 'Copy suggested fix'; }, 1500);
 });
 $('table-filter').addEventListener('input', filterTables);
+$('alert-sound-enabled').addEventListener('change', e => { alertSoundEnabled = e.target.checked; localStorage.setItem('linuxlens.alertSound', String(alertSoundEnabled)); if (alertSoundEnabled) beepFiveTimes(); });
+$('test-alert-sound').addEventListener('click', () => { alertSoundEnabled = true; $('alert-sound-enabled').checked = true; localStorage.setItem('linuxlens.alertSound', 'true'); beepFiveTimes(); });
 $('show-demo').addEventListener('click', () => {
   demo = true;
   history = Array.from({length: 30}, (_, i) => ({time: new Date(Date.now() - (29 - i) * 10000).toISOString(), cpu: 20 + Math.sin(i * 0.7) * 9 + i % 4, memory: {total: 8, available: 3 + Math.sin(i * 0.4) * 0.2}, diskUsed: 55 + i * 0.1}));

@@ -18,6 +18,7 @@
     <a href="#hardware" data-page="hardware">♨ <span>Hardware &amp; health</span></a>
     <a href="#services" data-page="services">⚙ <span>Apps &amp; services</span></a>
     <a href="#security" data-page="security">◈ <span>Security</span></a>
+    <a href="#alerts" data-page="alerts">🔔 <span>Alerts</span></a>
   </nav>
   <div class="aside-bottom"><span class="dot"></span> Read-only agent<p>See your server. Understand it.</p></div>
 </aside>
@@ -36,6 +37,16 @@
   <div class="preview-icon">!</div>
   <div><strong>This dashboard is showing a local preview.</strong><p>Install LinuxLens on the Linux server you want to monitor, then open that server’s dashboard address.</p></div>
   <div class="actions"><a class="button" href="https://github.com/Cipl2026/linuxlens#install" target="_blank" rel="noopener">Open install steps →</a><button id="show-demo" class="quiet">Explore example dashboard</button></div>
+</section>
+
+<section class="page" data-view="alerts" hidden>
+  <article>
+    <div class="card-head"><div><h2>Server alerts</h2><p>Browser sound alerts for internet loss and a power source going offline.</p></div><span id="alerts-state" class="badge neutral">MONITORING</span></div>
+    <div id="alert-cards" class="metrics"></div>
+    <div class="alert-controls"><label><input id="alert-sound-enabled" type="checkbox"> Enable sound alerts</label><button id="test-alert-sound" class="quiet">Test 5 beeps</button></div>
+    <p class="footnote">Sound requires this page to be open and enabled once in the browser. Internet loss beeps five times per outage. A power alert works only when Linux exposes a battery, UPS, or mains status under <code>/sys/class/power_supply</code>.</p>
+  </article>
+  <article><h2>How alerts work</h2><div id="alert-details"></div></article>
 </section>
 <div class="heading">
   <div><p class="eyebrow">EVERY NUMBER, EXPLAINED.</p><h1 id="page-title">Your server at a glance.</h1><p id="page-description">Understand what is working, what needs attention, and what to check next.</p></div>
