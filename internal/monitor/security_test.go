@@ -52,7 +52,7 @@ func TestSecuritySSH(t *testing.T) {
 	got, findings:=securitySSH(events,map[string]bool{"ops":true},now)
 	if got.DistinctIPs!=2 || len(got.FailedThenSucceeded)!=1 || got.FailedThenSucceeded[0]!="198.51.100.2" {t.Fatalf("unexpected SSH summary: %+v",got)}
 	if len(got.Hourly)!=3 || got.Offenders[0].Users[0]!="ops" {t.Fatalf("unexpected hourly/offender data: %+v",got)}
-	if len(findings)!=1 || findings[0].ID!="ssh-invalid-user-baduser" {t.Fatalf("unknown user findings: %+v",findings)}
+	if len(findings)!=2 || findings[0].ID!="ssh-invalid-user-baduser" || findings[1].ID!="ssh-failed-then-success" {t.Fatalf("unexpected SSH findings: %+v",findings)}
 }
 
 func TestPrivilegeLogAggregatesWithoutCommands(t *testing.T) {

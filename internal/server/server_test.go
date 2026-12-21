@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net"
+	"sort"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -20,6 +21,7 @@ import (
 
 func newTestServer(t *testing.T, opts Options) (*Server, http.Handler) {
 	t.Helper()
+	if len(opts.AllowedHosts) == 0 { opts.AllowedHosts = []string{"server.example"} }
 	assets := fstest.MapFS{"index.html": {Data: []byte("<!doctype html>ok")}, "login.html": {Data: []byte("<form method=post></form>")}, "app.js": {Data: []byte("")}, "style.css": {Data: []byte("")}}
 	s := New(monitor.NewCollector(monitor.Config{Probes: false}), assets, opts)
 	s.Collect(context.Background(), false)
@@ -111,6 +113,7 @@ func TestHistorySince(t *testing.T) {
 	if len(all) != 2 {
 		t.Fatalf("history len %d, want 2", len(all))
 	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Time.Before(all[j].Time) })
 	var newer []historyPoint
 	target := "/api/history?since=" + all[0].Time.Format(time.RFC3339Nano)
 	json.Unmarshal(do(h, "GET", target, "192.0.2.1:1", "192.0.2.2").Body.Bytes(), &newer)
