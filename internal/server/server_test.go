@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -115,7 +116,7 @@ func TestHistorySince(t *testing.T) {
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].Time.Before(all[j].Time) })
 	var newer []historyPoint
-	target := "/api/history?since=" + all[0].Time.Format(time.RFC3339Nano)
+	target := "/api/history?since=" + strconv.FormatInt(all[0].Time.Add(time.Second).UnixMilli(), 10)
 	json.Unmarshal(do(h, "GET", target, "192.0.2.1:1", "192.0.2.2").Body.Bytes(), &newer)
 	if len(newer) != 1 {
 		t.Errorf("since filter returned %d points, want 1", len(newer))
