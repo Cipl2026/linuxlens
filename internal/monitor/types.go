@@ -193,6 +193,14 @@ type Probes struct {
 	CheckedAt time.Time `json:"checkedAt"`
 }
 
+// PowerSource reports an external power input exposed by Linux sysfs.
+type PowerSource struct {
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	Online    bool   `json:"online"`
+	HasOnline bool   `json:"hasOnline"`
+}
+
 type SSHEvent struct {
 	Time           string `json:"time"`
 	User           string `json:"user"`
@@ -317,6 +325,7 @@ type Snapshot struct {
 	Web             WebActivity       `json:"web"`
 	Security        Security          `json:"security"`
 	Probes          Probes            `json:"probes"`
+	PowerSources    []PowerSource     `json:"powerSources"`
 	DNS             string            `json:"dns"`
 	Internet        string            `json:"internet"`
 	Sources         map[string]Source `json:"sources"`

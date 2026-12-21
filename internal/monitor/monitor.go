@@ -211,7 +211,7 @@ func (c *Collector) Collect(ctx context.Context, force bool) Snapshot {
 	s := Snapshot{
 		Time: now, Version: c.cfg.Version, TimeZone: formatZone(zone, offset), CPUs: runtime.NumCPU(), CPU: -1,
 		Disks: []Disk{}, Processes: []Process{}, ProcessGroups: []ProcessGroup{}, Accounts: []Account{},
-		Sessions: []Session{}, Peers: []Peer{}, Listening: []ListenPort{}, Network: []Network{},
+		Sessions: []Session{}, Peers: []Peer{}, Listening: []ListenPort{}, Network: []Network{}, PowerSources: []PowerSource{},
 		ServiceFailures: []ServiceFailure{}, Sources: map[string]Source{}, Notices: []string{},
 		SSH: SSHActivity{ByIP: []SSHIP{}, Recent: []SSHEvent{}}, Web: WebActivity{ByIP: []WebIP{}, TopPaths: []PathCount{}, Sources: []string{}, Probing: []WebProbe{}},
 	}
@@ -229,6 +229,7 @@ func (c *Collector) Collect(ctx context.Context, force bool) Snapshot {
 	}
 
 	c.collectSystem(&s)
+	s.PowerSources, s.Sources["power"] = collectPowerSources(c.root, now)
 	s.CPUInfo, s.Sources["hardware"] = collectCPUInfo(c.root, s.CPUs, now)
 	s.Thermal, s.Sources["thermal"] = collectThermal(c.root, now)
 	c.slowMu.Lock()

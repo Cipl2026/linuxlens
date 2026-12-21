@@ -3,10 +3,34 @@ package monitor
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
+
+func collectPowerSources(root string, now time.Time) ([]PowerSource, Source) {
+	paths, _ := filepath.Glob(filepath.Join(root, "sys/class/power_supply/*"))
+	sources := []PowerSource{}
+	for _, path := range paths {
+		kind := strings.TrimSpace(read(filepath.Join(path, "type")))
+		switch strings.ToLower(kind) {
+		case "mains", "usb", "usb_c", "ups":
+		default:
+			continue
+		}
+		value, err := os.ReadFile(filepath.Join(path, "online"))
+		if err != nil { continue }
+		state := strings.TrimSpace(string(value))
+		if state != "0" && state != "1" { continue }
+		sources = append(sources, PowerSource{Name: filepath.Base(path), Kind: kind, Online: state == "1", HasOnline: true})
+	}
+	if len(sources) == 0 {
+		return sources, unavailable("/sys/class/power_supply", "This machine does not expose an external power or UPS online status.", "A power-loss alert needs a battery-backed system, supported UPS signal, or an external monitor that stays online.", now)
+	}
+	sort.Slice(sources, func(i, j int) bool { return sources[i].Name < sources[j].Name })
+	return sources, ok("/sys/class/power_supply", now)
+}
 
 // parseCPUInfo reads the processor model and topology from /proc/cpuinfo text.
 func parseCPUInfo(text string, logical int) CPUInfo {
