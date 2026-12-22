@@ -164,7 +164,7 @@ func sameOrigin(r *http.Request) bool {
 	if value == "" {
 		value = r.Header.Get("Referer")
 	}
-	if value == "" {
+	if value == "" || strings.EqualFold(strings.TrimSpace(value), "null") {
 		return true
 	}
 	u, err := url.Parse(value)
