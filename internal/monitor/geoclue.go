@@ -93,9 +93,12 @@ func (g *geoclueLocator) locate(ctx context.Context) locResult {
 			}
 		}
 		if installed {
-			return locResult{status: "not-applicable", detail: "GeoClue is installed but not running. LinuxLens does not start it."}
+			if _, startErr := bus.Call(ctx, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.StartServiceByName", gcService, uint32(0)); startErr != nil {
+				return locResult{status: "not-applicable", detail: "GeoClue is installed but could not be started over the system D-Bus (" + startErr.Error() + ")."}
+			}
+			running = true
 		}
-		return locResult{status: "not-applicable", detail: "GeoClue is not installed (normal on servers)."}
+		if !running { return locResult{status: "not-applicable", detail: "GeoClue is not installed (normal on servers)."} }
 	}
 
 	level := gcAccuracyCity
