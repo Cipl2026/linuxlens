@@ -124,7 +124,9 @@ func (c *Collector) soundAlert() {
 	go func() {
 		for i := 0; i < 5; i++ {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			_ = exec.CommandContext(ctx, "speaker-test", "-D", "plughw:0,0", "-c", "2", "-t", "sine", "-f", "880", "-l", "1").Run()
+			frequency := "880"
+			if i%2 == 1 { frequency = "660" }
+			_ = exec.CommandContext(ctx, "speaker-test", "-D", "plughw:0,0", "-c", "2", "-t", "sine", "-f", frequency, "-l", "1").Run()
 			cancel()
 			time.Sleep(200 * time.Millisecond)
 		}
