@@ -281,6 +281,14 @@ CURRENT_LISTEN="$(get_env LINUXLENS_LISTEN)"
 FIRST_INSTALL=false
 [[ -z "$CURRENT_LISTEN" ]] && FIRST_INSTALL=true
 
+# New installations start behind the login page with a usable initial account.
+# Upgrades preserve whatever authentication settings the administrator chose.
+if [[ "$FIRST_INSTALL" == true ]] && [[ -z "$(get_env LINUXLENS_AUTH_USER)" ]] && [[ -z "$(get_env LINUXLENS_AUTH_PASSWORD_HASH)" ]]; then
+  set_env LINUXLENS_AUTH_USER "admin"
+  set_env LINUXLENS_AUTH_PASSWORD_HASH '$2y$12$mMiFyofk9uFC9.4A1LkULO7ML2JL/08rdHPLtccgIjjNReloTAbau'
+  say "Enabled dashboard sign-in for the new install (username: admin, initial password: admin123). Change it after first login."
+fi
+
 tailscale_ip() {
   { command -v tailscale >/dev/null 2>&1 && tailscale ip -4 2>/dev/null | head -n1; } ||
     { ip -4 -o addr show dev tailscale0 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}'; } || true

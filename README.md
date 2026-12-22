@@ -78,7 +78,7 @@ Anyone who can load LinuxLens can see usernames, source IPs, SSH key fingerprint
 | **SSH tunnel (most private)** | `LINUXLENS_LISTEN=127.0.0.1:9070` | Nothing is exposed. From your computer: `ssh -L 9070:127.0.0.1:9070 you@server`, then open `http://localhost:9070`. |
 | **Private network** (Tailscale, WireGuard, VPC) | `LINUXLENS_LISTEN=100.x.y.z:9070` | Only reachable on that address. |
 | **Public IP, your addresses only** | `LINUXLENS_LISTEN=0.0.0.0:9070` and `LINUXLENS_ALLOW=203.0.113.5` | LinuxLens refuses every other client. Also restrict TCP 9070 in your cloud firewall. |
-| **Sign-in** | `LINUXLENS_AUTH_USER` and `LINUXLENS_AUTH_PASSWORD_HASH` | Protects page and API routes with an in-memory session. Generate a bcrypt hash using `linuxlens -hash-password`; never put a plaintext password in the env file. |
+| **Sign-in** | `LINUXLENS_AUTH_USER` and `LINUXLENS_AUTH_PASSWORD_HASH` | New installs start with `admin` / `admin123`; change the password after first login. Upgrades preserve existing settings. Passwords are stored as bcrypt hashes. |
 
 Built-in protections:
 
