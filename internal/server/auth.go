@@ -165,7 +165,7 @@ func sameOrigin(r *http.Request) bool {
 		value = r.Header.Get("Referer")
 	}
 	if value == "" {
-		return false
+		return true
 	}
 	u, err := url.Parse(value)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -250,6 +250,10 @@ func logField(v string) string {
 func (s *Server) serveLogout(w http.ResponseWriter, r *http.Request) bool {
 	if !s.auth.enabled() || r.URL.Path != "/logout" {
 		return false
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return true
 	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
