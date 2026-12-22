@@ -171,7 +171,12 @@ func sameOrigin(r *http.Request) bool {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return false
 	}
-	return strings.EqualFold(u.Host, r.Host)
+	requestHost := r.Host
+	if host, port, splitErr := net.SplitHostPort(r.Host); splitErr == nil {
+		requestHost = host
+		if u.Port() != "" && u.Port() != port { return false }
+	} else if u.Port() != "" { return false }
+	return strings.EqualFold(u.Hostname(), strings.Trim(requestHost, "[]"))
 }
 
 func (s *Server) serveLogin(w http.ResponseWriter, r *http.Request) bool {
