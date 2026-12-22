@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"io/fs"
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"net/url"
 	"strconv"
 	"strings"
@@ -31,6 +33,7 @@ type authState struct {
 	mu                 sync.Mutex
 	sessions           map[string]authSession
 	failures           map[string]loginFailure
+	 statePath          string
 }
 
 type loginFailure struct { started time.Time; count int; blockedUntil time.Time }
@@ -39,7 +42,8 @@ func newAuthState(user, passwordHash, apiToken string, ttl time.Duration) *authS
 	if ttl <= 0 {
 		ttl = 12 * time.Hour
 	}
-	a := &authState{user: user, passwordHash: passwordHash, ttl: ttl, sessions: make(map[string]authSession), failures: make(map[string]loginFailure)}
+	a := &authState{user: user, passwordHash: passwordHash, ttl: ttl, statePath: "/var/lib/linuxlens/auth.json", sessions: make(map[string]authSession), failures: make(map[string]loginFailure)}
+	if b, err := os.ReadFile(a.statePath); err == nil { var saved struct{ User, PasswordHash string }; if json.Unmarshal(b, &saved) == nil && saved.User != "" && saved.PasswordHash != "" { a.user, a.passwordHash = saved.User, saved.PasswordHash } }
 	a.userHash = sha256.Sum256([]byte(user))
 	if apiToken != "" {
 		a.apiTokenHash = sha256.Sum256([]byte(apiToken))
@@ -47,6 +51,14 @@ func newAuthState(user, passwordHash, apiToken string, ttl time.Duration) *authS
 	}
 	return a
 }
+
+func (a *authState) changeCredentials(user, password string) error {
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost); if err != nil { return err }
+	if err := os.WriteFile(a.statePath, mustJSON(struct{ User, PasswordHash string }{user, string(hash)}), 0o600); err != nil { return err }
+	a.mu.Lock(); a.user, a.passwordHash = user, string(hash); a.userHash = sha256.Sum256([]byte(user)); a.sessions = make(map[string]authSession); a.mu.Unlock(); return nil
+}
+
+func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
 
 func (a *authState) loginBlocked(ip string, now time.Time) time.Duration {
 	a.mu.Lock()

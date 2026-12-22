@@ -63,6 +63,7 @@ const pages = {
   services: ['Apps & services', 'Which applications need attention?', 'Failed services and the programs using the most memory.'],
   security: ['Security', 'What should you review?', 'A read-only checklist of common server security settings and activity.'],
   alerts: ['Alerts', 'What needs your attention now?', 'Sound alerts for internet loss and power-source changes.'],
+  settings: ['Settings', 'Manage dashboard access.', 'Change the username, password, or log out.'],
 };
 
 let demo = false, current = null, history = [], busy = false, timer = null;
@@ -583,6 +584,7 @@ $('security-findings').addEventListener('click', event => {
 $('table-filter').addEventListener('input', filterTables);
 $('alert-sound-enabled').addEventListener('change', e => { alertSoundEnabled = e.target.checked; localStorage.setItem('linuxlens.alertSound', String(alertSoundEnabled)); if (alertSoundEnabled) beepFiveTimes(); });
 $('test-alert-sound').addEventListener('click', () => { alertSoundEnabled = true; $('alert-sound-enabled').checked = true; localStorage.setItem('linuxlens.alertSound', 'true'); beepFiveTimes(); });
+$('account-form').addEventListener('submit', async e => { e.preventDefault(); const r = $('account-result'); const body = new URLSearchParams({username: $('account-username').value, password: $('account-password').value}); const res = await fetch('/api/account', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body}); r.textContent = res.ok ? 'Saved. Please log in again.' : 'Could not save account.'; if (res.ok) setTimeout(() => location.href='/logout', 500); });
 $('show-demo').addEventListener('click', () => {
   demo = true;
   history = Array.from({length: 30}, (_, i) => ({time: new Date(Date.now() - (29 - i) * 10000).toISOString(), cpu: 20 + Math.sin(i * 0.7) * 9 + i % 4, memory: {total: 8, available: 3 + Math.sin(i * 0.4) * 0.2}, diskUsed: 55 + i * 0.1}));

@@ -204,6 +204,13 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		writeJSON(w, list)
 	})
 	mux.HandleFunc("/api/health", s.health)
+	mux.HandleFunc("/api/account", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost { w.Header().Set("Allow", "POST"); http.Error(w, "Method not allowed", http.StatusMethodNotAllowed); return }
+		r.Body = http.MaxBytesReader(w, r.Body, 4096); if err := r.ParseForm(); err != nil { http.Error(w, "Invalid account request", 400); return }
+		user, password := strings.TrimSpace(r.Form.Get("username")), r.Form.Get("password")
+		if len(user) < 2 || len(user) > 64 || len(password) < 8 || len(password) > 72 { http.Error(w, "Username must be 2-64 chars and password 8-72 bytes", 400); return }
+		if err := s.auth.changeCredentials(user, password); err != nil { http.Error(w, "Could not save account", 500); return }; writeJSON(w, map[string]string{"status":"updated"})
+	})
 	mux.HandleFunc("/api/alert-test", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost { w.Header().Set("Allow", "POST"); http.Error(w, "Method not allowed", http.StatusMethodNotAllowed); return }
 		s.collector.TestSoundAlert()
@@ -227,7 +234,8 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		loginPost := r.URL.Path == "/login" && r.Method == http.MethodPost
 		logoutPost := r.URL.Path == "/logout" && r.Method == http.MethodPost
 		alertPost := r.URL.Path == "/api/alert-test" && r.Method == http.MethodPost
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && !loginPost && !logoutPost && !alertPost {
+		accountPost := r.URL.Path == "/api/account" && r.Method == http.MethodPost
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !loginPost && !logoutPost && !alertPost && !accountPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}

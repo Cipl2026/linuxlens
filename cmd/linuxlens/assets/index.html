@@ -19,6 +19,7 @@
     <a href="#services" data-page="services">⚙ <span>Apps &amp; services</span></a>
     <a href="#security" data-page="security">◈ <span>Security</span></a>
     <a href="#alerts" data-page="alerts">🔔 <span>Alerts</span></a>
+    <a href="#settings" data-page="settings">⚙ <span>Settings</span></a>
   </nav>
   <div class="aside-bottom"><span class="dot"></span> Read-only agent<p>See your server. Understand it.</p></div>
 </aside>
@@ -48,6 +49,8 @@
   </article>
   <article><h2>How alerts work</h2><div id="alert-details"></div></article>
 </section>
+
+<section class="page" data-view="settings" hidden><article><h2>Account settings</h2><p>Change the dashboard username and password. Existing sessions are logged out after an update.</p><form id="account-form" class="login-card"><label for="account-username">Username</label><input id="account-username" name="username" required minlength="2" maxlength="64"><label for="account-password">New password</label><input id="account-password" name="password" type="password" required minlength="8" maxlength="72"><button type="submit">Save account</button><p id="account-result" class="source-line"></p></form><form method="post" action="/logout"><button type="submit" class="quiet">Log out</button></form></article></section>
 <div class="heading">
   <div><p class="eyebrow">EVERY NUMBER, EXPLAINED.</p><h1 id="page-title">Your server at a glance.</h1><p id="page-description">Understand what is working, what needs attention, and what to check next.</p></div>
   <span id="mode" class="badge neutral">Connecting</span>
