@@ -84,6 +84,7 @@ type Server struct {
 	refusalLog map[string]time.Time
 	concurrent chan struct{}
 	email *emailNotifier
+	alertState struct { internet string; power *bool }
 }
 
 type requestBucket struct { tokens float64; updated time.Time }
@@ -138,6 +139,25 @@ func (s *Server) collectLocked(ctx context.Context, force bool) {
 		s.history = append([]historyPoint(nil), s.history[len(s.history)-historySize:]...)
 	}
 	s.mu.Unlock()
+	s.sendServerAlerts(snap)
+}
+
+// sendServerAlerts runs in the service process, so alerts still work when the dashboard
+// browser loses the network connection.
+func (s *Server) sendServerAlerts(snap monitor.Snapshot) {
+	s.mu.Lock()
+	oldInternet := s.alertState.internet
+	oldPower := s.alertState.power
+	s.alertState.internet = snap.Probes.Internet
+	online := false
+	hasPower := false
+	for _, p := range snap.PowerSources { if p.HasOnline { hasPower = true; online = online || p.Online } }
+	if hasPower { s.alertState.power = &online }
+	s.mu.Unlock()
+	temp := 0.0; if snap.Thermal.CPU != nil { temp = snap.Thermal.CPU.Celsius }
+	status := fmt.Sprintf("Machine: %s\nOperating system: %s\nLocation: %s\nCPU temperature: %.1f °C\nPackage updates: %d available\nUp since: %s\nKernel: %s\nServer time zone: %s\nLinuxLens version: %s", snap.Host, snap.OS, snap.Location.Place, temp, snap.Packages.Updates, snap.BootTime.Format(time.RFC3339), snap.Kernel, snap.TimeZone, snap.Version)
+	if oldInternet == "reachable" && snap.Probes.Internet == "unreachable" { _ = s.email.send("LinuxLens alert: Internet unreachable", "The server outbound internet probe became unreachable.\n\n"+status) }
+	if oldPower != nil && *oldPower && hasPower && !online { _ = s.email.send("LinuxLens alert: Power source offline", "All exposed power sources are offline.\n\n"+status) }
 }
 
 // Run collects immediately and then on every interval until ctx ends.
@@ -213,9 +233,11 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		if err := s.auth.changeCredentials(user, password); err != nil { http.Error(w, "Could not save account", 500); return }; writeJSON(w, map[string]string{"status":"updated"})
 	})
 	mux.HandleFunc("/api/email", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet { writeJSON(w, s.email.public()); return }
 		if r.Method != http.MethodPost { w.Header().Set("Allow", "POST"); http.Error(w, "Method not allowed", 405); return }
 		r.Body=http.MaxBytesReader(w,r.Body,8192); if r.ParseForm()!=nil { http.Error(w,"Invalid email settings",400); return }
-		c:=emailConfig{Host:cleanEmail(r.Form.Get("host")),Port:cleanEmail(r.Form.Get("port")),User:cleanEmail(r.Form.Get("user")),Password:r.Form.Get("password"),From:cleanEmail(r.Form.Get("from")),To:cleanEmail(r.Form.Get("to"))}; if c.Port=="" { c.Port="587" }; if c.Host==""||c.User==""||c.Password==""||c.From==""||c.To=="" { http.Error(w,"All email fields are required",400); return }; s.email.mu.Lock(); err:=s.email.save(c); s.email.mu.Unlock(); if err!=nil { http.Error(w,"Could not save email settings",500); return }; writeJSON(w,map[string]string{"status":"saved"})
+		recipients := make([]string, 0, 5); for i := 1; i <= 5; i++ { if v := cleanEmail(r.Form.Get(fmt.Sprintf("recipient%d", i))); v != "" { recipients = append(recipients, v) } }; if len(recipients) == 0 { recipients = []string{cleanEmail(r.Form.Get("to"))} }
+		c:=emailConfig{Host:cleanEmail(r.Form.Get("host")),Port:cleanEmail(r.Form.Get("port")),User:cleanEmail(r.Form.Get("user")),Password:r.Form.Get("password"),From:cleanEmail(r.Form.Get("from")),To:strings.Join(recipients, ",")}; if c.Port=="" { c.Port="587" }; if c.Host==""||c.User==""||c.Password==""||c.From==""||c.To=="" { http.Error(w,"SMTP fields and at least one recipient are required",400); return }; s.email.mu.Lock(); err:=s.email.save(c); s.email.mu.Unlock(); if err!=nil { http.Error(w,"Could not save email settings",500); return }; writeJSON(w,map[string]string{"status":"saved"})
 	})
 	mux.HandleFunc("/api/email-test", func(w http.ResponseWriter, r *http.Request) { if r.Method!=http.MethodPost { http.Error(w,"Method not allowed",405); return }; if err:=s.email.send("LinuxLens test alert","LinuxLens email notifications are configured correctly."); err!=nil { http.Error(w,err.Error(),502); return }; writeJSON(w,map[string]string{"status":"sent"}) })
 	mux.HandleFunc("/api/email-alert", func(w http.ResponseWriter, r *http.Request) {
