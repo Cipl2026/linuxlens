@@ -83,6 +83,7 @@ type Server struct {
 	buckets map[string]requestBucket
 	refusalLog map[string]time.Time
 	concurrent chan struct{}
+	email *emailNotifier
 }
 
 type requestBucket struct { tokens float64; updated time.Time }
@@ -101,7 +102,7 @@ func New(collector *monitor.Collector, assets fs.FS, opts Options) *Server {
 	if opts.RequestBurst <= 0 { opts.RequestBurst = 40 }
 	if opts.MaxConcurrent <= 0 { opts.MaxConcurrent = 256 }
 	host, _ := os.Hostname()
-	return &Server{opts: opts, collector: collector, assets: assets, hostname: strings.ToLower(host), visits: map[string]dashboardVisit{}, auth: newAuthState(opts.AuthUser, opts.AuthPasswordHash, opts.APIToken, opts.SessionTTL), buckets: map[string]requestBucket{}, refusalLog: map[string]time.Time{}, concurrent: make(chan struct{}, opts.MaxConcurrent)}
+	return &Server{opts: opts, collector: collector, assets: assets, hostname: strings.ToLower(host), visits: map[string]dashboardVisit{}, auth: newAuthState(opts.AuthUser, opts.AuthPasswordHash, opts.APIToken, opts.SessionTTL), email: newEmailNotifier(), buckets: map[string]requestBucket{}, refusalLog: map[string]time.Time{}, concurrent: make(chan struct{}, opts.MaxConcurrent)}
 }
 
 // Collect takes one sample and stores it. It reports whether a forced
@@ -211,6 +212,12 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		if len(user) < 2 || len(user) > 64 || len(password) < 8 || len(password) > 72 { http.Error(w, "Username must be 2-64 chars and password 8-72 bytes", 400); return }
 		if err := s.auth.changeCredentials(user, password); err != nil { http.Error(w, "Could not save account", 500); return }; writeJSON(w, map[string]string{"status":"updated"})
 	})
+	mux.HandleFunc("/api/email", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost { w.Header().Set("Allow", "POST"); http.Error(w, "Method not allowed", 405); return }
+		r.Body=http.MaxBytesReader(w,r.Body,8192); if r.ParseForm()!=nil { http.Error(w,"Invalid email settings",400); return }
+		c:=emailConfig{Host:cleanEmail(r.Form.Get("host")),Port:cleanEmail(r.Form.Get("port")),User:cleanEmail(r.Form.Get("user")),Password:r.Form.Get("password"),From:cleanEmail(r.Form.Get("from")),To:cleanEmail(r.Form.Get("to"))}; if c.Port=="" { c.Port="587" }; if c.Host==""||c.User==""||c.Password==""||c.From==""||c.To=="" { http.Error(w,"All email fields are required",400); return }; s.email.mu.Lock(); err:=s.email.save(c); s.email.mu.Unlock(); if err!=nil { http.Error(w,"Could not save email settings",500); return }; writeJSON(w,map[string]string{"status":"saved"})
+	})
+	mux.HandleFunc("/api/email-test", func(w http.ResponseWriter, r *http.Request) { if r.Method!=http.MethodPost { http.Error(w,"Method not allowed",405); return }; if err:=s.email.send("LinuxLens test alert","LinuxLens email notifications are configured correctly."); err!=nil { http.Error(w,err.Error(),502); return }; writeJSON(w,map[string]string{"status":"sent"}) })
 	mux.HandleFunc("/api/alert-test", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost { w.Header().Set("Allow", "POST"); http.Error(w, "Method not allowed", http.StatusMethodNotAllowed); return }
 		s.collector.TestSoundAlert()
@@ -235,7 +242,8 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		logoutPost := r.URL.Path == "/logout" && r.Method == http.MethodPost
 		alertPost := r.URL.Path == "/api/alert-test" && r.Method == http.MethodPost
 		accountPost := r.URL.Path == "/api/account" && r.Method == http.MethodPost
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && !loginPost && !logoutPost && !alertPost && !accountPost {
+		emailPost := (r.URL.Path == "/api/email" || r.URL.Path == "/api/email-test") && r.Method == http.MethodPost
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !loginPost && !logoutPost && !alertPost && !accountPost && !emailPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
