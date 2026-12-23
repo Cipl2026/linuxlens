@@ -70,6 +70,7 @@ let demo = false, current = null, history = [], busy = false, timer = null;
 let alertPrevious = {internet: null, power: null};
 let alertSoundEnabled = localStorage.getItem('linuxlens.alertSound') === 'true';
 let alertEmailEnabled = localStorage.getItem('linuxlens.alertEmail') === 'true';
+let alertEmailEvents = JSON.parse(localStorage.getItem('linuxlens.alertEmailEvents') || '{"internet":true,"power":true,"temperature":true,"disk":true,"memory":true,"services":true,"packages":false,"reboot":true,"ssh":true,"ports":true}');
 let alertAudio = null;
 
 function navigate() {
@@ -334,11 +335,22 @@ function renderAlerts(s, supported, probes) {
   const internetDown = internet === 'unreachable';
   if (alertPrevious.internet === 'reachable' && internetDown) beepFiveTimes();
   if (alertPrevious.power === true && powers.length && powerOffline) beepFiveTimes();
-  if (alertEmailEnabled && alertPrevious.internet === 'reachable' && internetDown) sendEmailAlert('Internet unreachable', 'The server outbound internet probe became unreachable.');
-  if (alertEmailEnabled && alertPrevious.power === true && powers.length && powerOffline) sendEmailAlert('Power source offline', powers.map(x => `${x.name}: ${x.online ? 'online' : 'offline'}`).join(', '));
+  const cpuTemp = s.thermal?.cpu?.celsius ?? s.thermal?.readings?.[0]?.celsius;
+  const status = `Machine: ${s.host || 'unknown'}\nOperating system: ${s.os || 'unknown'}\nLocation: ${s.location?.place || s.location?.kindLabel || 'Unknown'}\nCPU temperature: ${cpuTemp != null ? `${Number(cpuTemp).toFixed(1)} °C` : 'Unknown'}\nPackage updates: ${s.packages?.updates ?? 'Unknown'} available\nUp since: ${s.bootTime || s.uptime || 'Unknown'}\nKernel: ${s.kernel || 'Unknown'}\nServer time zone: ${s.timeZone || 'Unknown'}\nLinuxLens version: ${s.version || 'current'}`;
+  const edge = (key, active, title, detail) => { if (alertEmailEnabled && alertEmailEvents[key] && alertPrevious[key] === false && active) sendEmailAlert(title, `${detail}\n\n${status}`); alertPrevious[key] = !!active; };
+  edge('temperature', cpuTemp != null && cpuTemp >= 80, 'High CPU temperature', `CPU temperature is ${Number(cpuTemp || 0).toFixed(1)} °C.`);
+  const diskHigh = Array.isArray(s.disks) && s.disks.some(d => d.total > 0 && ((d.total - d.free) / d.total) >= .85);
+  edge('disk', diskHigh, 'Low disk space', 'At least one filesystem is 85% or more full.');
+  edge('memory', s.memory?.total > 0 && (s.memory.available / s.memory.total) < .10, 'Low memory', 'Available memory is below 10% of total memory.');
+  edge('packages', (s.packages?.updates || 0) > 0, 'Package updates available', `${s.packages.updates} package updates are available.`);
+  edge('reboot', !!s.security?.rebootRequired, 'Reboot required', 'The server is waiting for a reboot after updates.');
+  edge('ssh', (s.ssh?.failed || 0) > 0, 'Failed SSH sign-ins', `${s.ssh.failed} failed SSH sign-in(s) were recorded in the current window.`);
+  edge('ports', Array.isArray(s.listening) && s.listening.some(p => p.exposure === 'all'), 'Exposed listening port', 'A service is listening on all network interfaces.');
+  if (alertEmailEnabled && alertEmailEvents.internet && alertPrevious.internet === 'reachable' && internetDown) sendEmailAlert('Internet unreachable', `The server outbound internet probe became unreachable.\n\n${status}`);
+  if (alertEmailEnabled && alertEmailEvents.power && alertPrevious.power === true && powers.length && powerOffline) sendEmailAlert('Power source offline', `${powers.map(x => `${x.name}: ${x.online ? 'online' : 'offline'}`).join(', ')}\n\n${status}`);
   const failedServices = Array.isArray(s.serviceFailures) ? s.serviceFailures : [];
   const serviceKey = failedServices.map(x => x.name).sort().join('|');
-  if (alertEmailEnabled && alertPrevious.services !== undefined && serviceKey && serviceKey !== alertPrevious.services) sendEmailAlert('Failed services detected', failedServices.map(x => x.name).join(', '));
+  if (alertEmailEnabled && alertEmailEvents.services && alertPrevious.services !== undefined && serviceKey && serviceKey !== alertPrevious.services) sendEmailAlert('Failed services detected', `${failedServices.map(x => x.name).join(', ')}\n\n${status}`);
   alertPrevious.services = serviceKey;
   alertPrevious.internet = internet === 'reachable' ? 'reachable' : internetDown ? 'unreachable' : alertPrevious.internet;
   alertPrevious.power = powers.length ? !powerOffline : alertPrevious.power;
@@ -353,6 +365,7 @@ function renderAlerts(s, supported, probes) {
   if (checkbox && checkbox.checked !== alertSoundEnabled) checkbox.checked = alertSoundEnabled;
   const emailCheckbox = $('alert-email-enabled');
   if (emailCheckbox && emailCheckbox.checked !== alertEmailEnabled) emailCheckbox.checked = alertEmailEnabled;
+  document.querySelectorAll('.alert-event').forEach(box => { box.checked = alertEmailEvents[box.dataset.event] !== false; });
 }
 
 async function sendEmailAlert(event, detail) {
@@ -597,6 +610,7 @@ $('security-findings').addEventListener('click', event => {
 $('table-filter').addEventListener('input', filterTables);
 $('alert-sound-enabled').addEventListener('change', e => { alertSoundEnabled = e.target.checked; localStorage.setItem('linuxlens.alertSound', String(alertSoundEnabled)); if (alertSoundEnabled) beepFiveTimes(); });
 $('alert-email-enabled').addEventListener('change', e => { alertEmailEnabled = e.target.checked; localStorage.setItem('linuxlens.alertEmail', String(alertEmailEnabled)); });
+document.querySelectorAll('.alert-event').forEach(box => box.addEventListener('change', e => { alertEmailEvents[e.target.dataset.event] = e.target.checked; localStorage.setItem('linuxlens.alertEmailEvents', JSON.stringify(alertEmailEvents)); }));
 $('test-alert-sound').addEventListener('click', () => { alertSoundEnabled = true; $('alert-sound-enabled').checked = true; localStorage.setItem('linuxlens.alertSound', 'true'); beepFiveTimes(); });
 $('account-form').addEventListener('submit', async e => { e.preventDefault(); const r = $('account-result'); const body = new URLSearchParams({username: $('account-username').value, password: $('account-password').value}); const res = await fetch('/api/account', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body}); r.textContent = res.ok ? 'Saved. Please log in again.' : 'Could not save account.'; if (res.ok) setTimeout(() => location.href='/logout', 500); });
 $('email-form').addEventListener('submit', async e => { e.preventDefault(); const r=$('email-result'); const res=await fetch('/api/email',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(new FormData(e.target))}); r.textContent=res.ok?'Email settings saved.':'Could not save email settings.'; });
