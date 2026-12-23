@@ -65,7 +65,8 @@ func (c Config) withDefaults() Config {
 		c.TCPProbeAddr = "1.1.1.1:443"
 	}
 	if c.ProbeInterval <= 0 {
-		c.ProbeInterval = time.Minute
+		// Keep outage alerts responsive; the server collection loop runs every 10s.
+		c.ProbeInterval = 5 * time.Second
 	}
 	if c.ActivityInterval <= 0 {
 		c.ActivityInterval = time.Minute
