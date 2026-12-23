@@ -218,6 +218,15 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		c:=emailConfig{Host:cleanEmail(r.Form.Get("host")),Port:cleanEmail(r.Form.Get("port")),User:cleanEmail(r.Form.Get("user")),Password:r.Form.Get("password"),From:cleanEmail(r.Form.Get("from")),To:cleanEmail(r.Form.Get("to"))}; if c.Port=="" { c.Port="587" }; if c.Host==""||c.User==""||c.Password==""||c.From==""||c.To=="" { http.Error(w,"All email fields are required",400); return }; s.email.mu.Lock(); err:=s.email.save(c); s.email.mu.Unlock(); if err!=nil { http.Error(w,"Could not save email settings",500); return }; writeJSON(w,map[string]string{"status":"saved"})
 	})
 	mux.HandleFunc("/api/email-test", func(w http.ResponseWriter, r *http.Request) { if r.Method!=http.MethodPost { http.Error(w,"Method not allowed",405); return }; if err:=s.email.send("LinuxLens test alert","LinuxLens email notifications are configured correctly."); err!=nil { http.Error(w,err.Error(),502); return }; writeJSON(w,map[string]string{"status":"sent"}) })
+	mux.HandleFunc("/api/email-alert", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost { http.Error(w, "Method not allowed", 405); return }
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		if r.ParseForm() != nil { http.Error(w, "Invalid alert", 400); return }
+		event, detail := strings.TrimSpace(r.Form.Get("event")), strings.TrimSpace(r.Form.Get("detail"))
+		if event == "" || detail == "" { http.Error(w, "Event and detail are required", 400); return }
+		if err := s.email.send("LinuxLens alert: "+event, detail); err != nil { http.Error(w, err.Error(), 502); return }
+		writeJSON(w, map[string]string{"status":"sent"})
+	})
 	mux.HandleFunc("/api/alert-test", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost { w.Header().Set("Allow", "POST"); http.Error(w, "Method not allowed", http.StatusMethodNotAllowed); return }
 		s.collector.TestSoundAlert()
@@ -242,7 +251,7 @@ func (s *Server) Handler(ctx context.Context) http.Handler {
 		logoutPost := r.URL.Path == "/logout" && r.Method == http.MethodPost
 		alertPost := r.URL.Path == "/api/alert-test" && r.Method == http.MethodPost
 		accountPost := r.URL.Path == "/api/account" && r.Method == http.MethodPost
-		emailPost := (r.URL.Path == "/api/email" || r.URL.Path == "/api/email-test") && r.Method == http.MethodPost
+		emailPost := (r.URL.Path == "/api/email" || r.URL.Path == "/api/email-test" || r.URL.Path == "/api/email-alert") && r.Method == http.MethodPost
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && !loginPost && !logoutPost && !alertPost && !accountPost && !emailPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return

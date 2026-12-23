@@ -44,8 +44,8 @@
   <article>
     <div class="card-head"><div><h2>Server alerts</h2><p>Browser sound alerts for internet loss and a power source going offline.</p></div><span id="alerts-state" class="badge neutral">MONITORING</span></div>
     <div id="alert-cards" class="metrics"></div>
-    <div class="alert-controls"><label><input id="alert-sound-enabled" type="checkbox"> Enable sound alerts</label><button id="test-alert-sound" class="quiet">Test 5 beeps</button></div>
-    <p class="footnote">Sound requires this page to be open and enabled once in the browser. Internet loss beeps five times per outage. A power alert works only when Linux exposes a battery, UPS, or mains status under <code>/sys/class/power_supply</code>.</p>
+    <div class="alert-controls"><label><input id="alert-sound-enabled" type="checkbox"> Enable sound alerts</label><button id="test-alert-sound" class="quiet">Test 5 beeps</button><label><input id="alert-email-enabled" type="checkbox"> Enable email alerts</label></div>
+    <p class="footnote">Email alerts use the SMTP account configured in Settings. Internet loss, power-source failure, and failed systemd services send one email when the status changes.</p>
   </article>
   <article><h2>How alerts work</h2><div id="alert-details"></div></article>
 </section>

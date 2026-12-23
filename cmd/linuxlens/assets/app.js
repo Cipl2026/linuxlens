@@ -69,6 +69,7 @@ const pages = {
 let demo = false, current = null, history = [], busy = false, timer = null;
 let alertPrevious = {internet: null, power: null};
 let alertSoundEnabled = localStorage.getItem('linuxlens.alertSound') === 'true';
+let alertEmailEnabled = localStorage.getItem('linuxlens.alertEmail') === 'true';
 let alertAudio = null;
 
 function navigate() {
@@ -333,6 +334,12 @@ function renderAlerts(s, supported, probes) {
   const internetDown = internet === 'unreachable';
   if (alertPrevious.internet === 'reachable' && internetDown) beepFiveTimes();
   if (alertPrevious.power === true && powers.length && powerOffline) beepFiveTimes();
+  if (alertEmailEnabled && alertPrevious.internet === 'reachable' && internetDown) sendEmailAlert('Internet unreachable', 'The server outbound internet probe became unreachable.');
+  if (alertEmailEnabled && alertPrevious.power === true && powers.length && powerOffline) sendEmailAlert('Power source offline', powers.map(x => `${x.name}: ${x.online ? 'online' : 'offline'}`).join(', '));
+  const failedServices = Array.isArray(s.serviceFailures) ? s.serviceFailures : [];
+  const serviceKey = failedServices.map(x => x.name).sort().join('|');
+  if (alertEmailEnabled && alertPrevious.services !== undefined && serviceKey && serviceKey !== alertPrevious.services) sendEmailAlert('Failed services detected', failedServices.map(x => x.name).join(', '));
+  alertPrevious.services = serviceKey;
   alertPrevious.internet = internet === 'reachable' ? 'reachable' : internetDown ? 'unreachable' : alertPrevious.internet;
   alertPrevious.power = powers.length ? !powerOffline : alertPrevious.power;
   const active = internetDown || powerOffline;
@@ -344,6 +351,12 @@ function renderAlerts(s, supported, probes) {
   $('alert-details').innerHTML = row('Sound alerts', alertSoundEnabled ? 'Enabled' : 'Disabled') + row('Internet alert', 'Five beeps once when status changes to unreachable') + row('Power alert', powers.length ? 'Five beeps when an exposed source changes offline' : 'Unavailable on this host') + row('Last probe', dateOf(probes.checkedAt));
   const checkbox = $('alert-sound-enabled');
   if (checkbox && checkbox.checked !== alertSoundEnabled) checkbox.checked = alertSoundEnabled;
+  const emailCheckbox = $('alert-email-enabled');
+  if (emailCheckbox && emailCheckbox.checked !== alertEmailEnabled) emailCheckbox.checked = alertEmailEnabled;
+}
+
+async function sendEmailAlert(event, detail) {
+  try { await fetch('/api/email-alert', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams({event, detail})}); } catch (_) {}
 }
 
 function renderHardware(s, supported, src, unavailable) {
@@ -583,6 +596,7 @@ $('security-findings').addEventListener('click', event => {
 });
 $('table-filter').addEventListener('input', filterTables);
 $('alert-sound-enabled').addEventListener('change', e => { alertSoundEnabled = e.target.checked; localStorage.setItem('linuxlens.alertSound', String(alertSoundEnabled)); if (alertSoundEnabled) beepFiveTimes(); });
+$('alert-email-enabled').addEventListener('change', e => { alertEmailEnabled = e.target.checked; localStorage.setItem('linuxlens.alertEmail', String(alertEmailEnabled)); });
 $('test-alert-sound').addEventListener('click', () => { alertSoundEnabled = true; $('alert-sound-enabled').checked = true; localStorage.setItem('linuxlens.alertSound', 'true'); beepFiveTimes(); });
 $('account-form').addEventListener('submit', async e => { e.preventDefault(); const r = $('account-result'); const body = new URLSearchParams({username: $('account-username').value, password: $('account-password').value}); const res = await fetch('/api/account', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body}); r.textContent = res.ok ? 'Saved. Please log in again.' : 'Could not save account.'; if (res.ok) setTimeout(() => location.href='/logout', 500); });
 $('email-form').addEventListener('submit', async e => { e.preventDefault(); const r=$('email-result'); const res=await fetch('/api/email',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(new FormData(e.target))}); r.textContent=res.ok?'Email settings saved.':'Could not save email settings.'; });
