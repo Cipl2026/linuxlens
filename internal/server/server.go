@@ -156,7 +156,10 @@ func (s *Server) sendServerAlerts(snap monitor.Snapshot) {
 	s.mu.Unlock()
 	temp := 0.0; if snap.Thermal.CPU != nil { temp = snap.Thermal.CPU.Celsius }
 	status := fmt.Sprintf("Machine: %s\nOperating system: %s\nLocation: %s\nCPU temperature: %.1f °C\nPackage updates: %d available\nUp since: %s\nKernel: %s\nServer time zone: %s\nLinuxLens version: %s", snap.Host, snap.OS, snap.Location.Place, temp, snap.Packages.Updates, snap.BootTime.Format(time.RFC3339), snap.Kernel, snap.TimeZone, snap.Version)
-	if oldInternet != "unreachable" && snap.Probes.Internet == "unreachable" { if err := s.email.send("LinuxLens alert: Internet unreachable", "The server outbound internet probe became unreachable.\n\n"+status); err != nil { log.Printf("linuxlens: internet alert email failed: %v", err) } }
+	if oldInternet != "unreachable" && snap.Probes.Internet == "unreachable" {
+		s.collector.TestSoundAlert()
+		if err := s.email.send("LinuxLens alert: Internet unreachable", "The server outbound internet probe became unreachable.\n\n"+status); err != nil { log.Printf("linuxlens: internet alert email failed: %v", err) }
+	}
 	if oldPower != nil && *oldPower && hasPower && !online { if err := s.email.send("LinuxLens alert: Power source offline", "All exposed power sources are offline.\n\n"+status); err != nil { log.Printf("linuxlens: power alert email failed: %v", err) } }
 }
 
