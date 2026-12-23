@@ -256,7 +256,7 @@ func (c *Collector) Collect(ctx context.Context, force bool) Snapshot {
 	c.collectSystem(&s)
 	s.PowerSources, s.Sources["power"] = collectPowerSources(c.root, now)
 	if c.cfg.SoundAlerts {
-		if c.lastInternet == "reachable" && s.Internet == "unreachable" { c.soundAlert() }
+		if c.lastInternet != "unreachable" && s.Internet == "unreachable" { c.soundAlert() }
 		c.lastInternet = s.Internet
 		if len(s.PowerSources) > 0 {
 			online := false; for _, p := range s.PowerSources { if p.Online { online = true; break } }
